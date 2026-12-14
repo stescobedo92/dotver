@@ -52,6 +52,36 @@ public sealed partial class SystemEnvironmentContext : IEnvironmentContext
         Assembly.GetEntryAssembly() is { } entry && string.IsNullOrEmpty(entry.Location);
 #pragma warning restore IL3000
 
+    public bool IsWritableByOthers(string path)
+    {
+        // Windows: the per-user profile and temp directories are private by
+        // default and ACLs are not evaluated here.
+        if (OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        try
+        {
+            // An ancestor counts even when the path itself does not exist yet:
+            // whoever can write to it can create (or re-create) the rest.
+            for (var current = new DirectoryInfo(Path.GetFullPath(path)); current is not null; current = current.Parent)
+            {
+                if (current.Exists && (File.GetUnixFileMode(current.FullName) & UnixFileMode.OtherWrite) != 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            // Cannot tell: do not persist a location that could not be inspected.
+            return true;
+        }
+    }
+
     public bool IsWindows => OperatingSystem.IsWindows();
 
     public bool IsLinux => OperatingSystem.IsLinux();

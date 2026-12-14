@@ -20,6 +20,14 @@ public interface IEnvironmentContext
     /// </summary>
     bool IsSingleFileExecutable { get; }
 
+    /// <summary>
+    /// True when users other than the current one can write to
+    /// <paramref name="path"/> or to one of its ancestors (a home under /tmp,
+    /// for example). Whoever can write there can replace what is stored in it,
+    /// so such a location is never wired into PATH or shell profiles.
+    /// </summary>
+    bool IsWritableByOthers(string path);
+
     /// <summary>Informational version of the running dotver build (e.g. 0.4.0), without build metadata.</summary>
     string ProductVersion { get; }
     IReadOnlyList<string> GetPathEntries();

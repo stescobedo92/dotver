@@ -89,6 +89,23 @@ public sealed class DoctorPruneServiceTests
     }
 
     [Fact]
+    public async Task Fix_IsTheExplicitRequestToMakeThisHomeTheConfiguredOne()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        var configStore = new InMemoryConfigStore(DotVerConfig.Empty);
+        var bootstrap = new FakeBootstrap(paths);
+        var doctor = new DoctorService(new InventoryService(paths, environment, configStore), configStore, new GlobalJsonService(), bootstrap, paths, environment);
+
+        await doctor.FixAsync(CancellationToken.None);
+
+        // Ordinary commands never take over a machine set up for another home;
+        // `doctor --fix` is the one the user runs to do exactly that.
+        Assert.True(bootstrap.AdoptRequested);
+    }
+
+    [Fact]
     public async Task Fix_SanitizesControlCharactersFromConfig()
     {
         using var sandbox = new TestSandbox(TestPlatform.Windows);
@@ -204,6 +221,14 @@ public sealed class DoctorPruneServiceTests
     private sealed class FakeBootstrap(DotVerPaths paths) : IEnvironmentBootstrapService
     {
         public int Calls { get; private set; }
+
+        public bool? AdoptRequested { get; private set; }
+
+        public Task<EnvironmentBootstrapResult> EnsureConfiguredAsync(bool adoptThisHome, CancellationToken cancellationToken)
+        {
+            AdoptRequested = adoptThisHome;
+            return EnsureConfiguredAsync(cancellationToken);
+        }
 
         public Task<EnvironmentBootstrapResult> EnsureConfiguredAsync(CancellationToken cancellationToken)
         {

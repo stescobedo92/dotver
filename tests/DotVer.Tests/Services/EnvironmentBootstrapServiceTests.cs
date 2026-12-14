@@ -121,6 +121,7 @@ public sealed class EnvironmentBootstrapServiceTests
         public bool IsMacOS => inner.IsMacOS;
         public string RuntimeArchitecture => inner.RuntimeArchitecture;
         public bool IsSingleFileExecutable => inner.IsSingleFileExecutable;
+        public bool IsWritableByOthers(string path) => inner.IsWritableByOthers(path);
         public string ProductVersion => inner.ProductVersion;
         public IReadOnlyList<string> GetPathEntries() => inner.GetPathEntries();
         public IReadOnlyList<string> GetKnownDotnetRoots() => inner.GetKnownDotnetRoots();
@@ -128,6 +129,94 @@ public sealed class EnvironmentBootstrapServiceTests
         public string? GetUserEnvironmentVariable(string name) => inner.GetUserEnvironmentVariable(name);
         public void SetUserEnvironmentVariable(string name, string value) => inner.SetUserEnvironmentVariable(name, value);
         public void DeleteUserEnvironmentVariable(string name) => inner.DeleteUserEnvironmentVariable(name);
+    }
+
+    [Fact]
+    public async Task UnixBootstrap_WithAOneOffHome_AddsNothingToAProfileThatHasNoBlock()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        await new EnvironmentBootstrapService(paths, environment, new ShimService(paths, environment)).EnsureConfiguredAsync(CancellationToken.None);
+        // The user took the block out of .zshrc; .bashrc and .profile still have it.
+        var zshrc = Path.Combine(environment.HomeDirectory, ".zshrc");
+        const string userContent = "# my zshrc\n";
+        File.WriteAllText(zshrc, userContent);
+
+        environment.SetUserEnvironmentVariable("DOTVER_HOME", Path.Combine(sandbox.Root, "tmp", "try"));
+        var temporary = DotVerPaths.From(environment);
+        var result = await new EnvironmentBootstrapService(temporary, environment, new ShimService(temporary, environment))
+            .EnsureConfiguredAsync(CancellationToken.None);
+
+        // The machine is set up for another home: a one-off home must not get
+        // a foothold in the one profile that happens to have no block.
+        Assert.Equal(userContent, File.ReadAllText(zshrc));
+        Assert.Empty(result.ProfilesUpdated);
+    }
+
+    [Fact]
+    public async Task UnixBootstrap_WhenTheDefaultHomeIsSetUp_AOneOffHomeAddsNothing()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        // ~/.dotver exists and is dotver's, but no profile carries a block right now.
+        var defaultHome = Directory.CreateDirectory(Path.Combine(environment.HomeDirectory, ".dotver")).FullName;
+        File.WriteAllText(Path.Combine(defaultHome, ".dotver-home"), "marker");
+        var paths = DotVerPaths.From(environment);
+
+        var result = await new EnvironmentBootstrapService(paths, environment, new ShimService(paths, environment))
+            .EnsureConfiguredAsync(CancellationToken.None);
+
+        Assert.Empty(result.ProfilesUpdated);
+        Assert.False(File.Exists(Path.Combine(environment.HomeDirectory, ".bashrc")));
+        Assert.Contains(result.Notes, note => note.Contains("another DOTVER_HOME", StringComparison.Ordinal));
+        Assert.Contains(result.Notes, note => note.Contains("doctor --fix", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(TestPlatform.Linux)]
+    [InlineData(TestPlatform.Windows)]
+    public async Task Bootstrap_InALocationOtherUsersCanWrite_NeverPersistsIt(TestPlatform platform)
+    {
+        using var sandbox = new TestSandbox(platform);
+        var environment = sandbox.CreateEnvironment();
+        var shared = Path.Combine(sandbox.Root, "tmp");
+        environment.SharedLocations.Add(shared);
+        environment.SetUserEnvironmentVariable("DOTVER_HOME", Path.Combine(shared, "try"));
+        var writesBefore = environment.UserVariableWrites;
+        var paths = DotVerPaths.From(environment);
+        var bootstrap = new EnvironmentBootstrapService(paths, environment, new ShimService(paths, environment));
+
+        var automatic = await bootstrap.EnsureConfiguredAsync(CancellationToken.None);
+        // Not even when asked to: whoever can write there could replace the
+        // scripts every future shell would source.
+        var explicitSetup = await bootstrap.EnsureConfiguredAsync(adoptThisHome: true, CancellationToken.None);
+
+        Assert.Empty(automatic.ProfilesUpdated);
+        Assert.Empty(explicitSetup.ProfilesUpdated);
+        Assert.False(automatic.PersistentPathUpdated);
+        Assert.Equal(writesBefore, environment.UserVariableWrites);
+        Assert.Contains(explicitSetup.Notes, note => note.Contains("other users", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ExplicitSetup_AdoptsThisHomeAndRewritesTheBlocksOfTheOldOne()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        await new EnvironmentBootstrapService(paths, environment, new ShimService(paths, environment)).EnsureConfiguredAsync(CancellationToken.None);
+
+        environment.SetUserEnvironmentVariable("DOTVER_HOME", Path.Combine(sandbox.Root, "new-home"));
+        var moved = DotVerPaths.From(environment);
+        // `dotver doctor --fix`: the user asked for this home to be the one.
+        var result = await new EnvironmentBootstrapService(moved, environment, new ShimService(moved, environment))
+            .EnsureConfiguredAsync(adoptThisHome: true, CancellationToken.None);
+
+        var bashrc = File.ReadAllText(Path.Combine(environment.HomeDirectory, ".bashrc"));
+        Assert.Contains(Path.Combine(moved.Env, "dotver.sh"), bashrc, StringComparison.Ordinal);
+        Assert.DoesNotContain(Path.Combine(paths.Env, "dotver.sh"), bashrc, StringComparison.Ordinal);
+        Assert.NotEmpty(result.ProfilesUpdated);
     }
 
     [Fact]

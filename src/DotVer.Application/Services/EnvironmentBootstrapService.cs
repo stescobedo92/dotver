@@ -25,7 +25,10 @@ public sealed class EnvironmentBootstrapService : IEnvironmentBootstrapService
 
     private string RecordPath => Path.Combine(_paths.Home, "bootstrap.json");
 
-    public async Task<EnvironmentBootstrapResult> EnsureConfiguredAsync(CancellationToken cancellationToken)
+    public Task<EnvironmentBootstrapResult> EnsureConfiguredAsync(CancellationToken cancellationToken) =>
+        EnsureConfiguredAsync(adoptThisHome: false, cancellationToken);
+
+    public async Task<EnvironmentBootstrapResult> EnsureConfiguredAsync(bool adoptThisHome, CancellationToken cancellationToken)
     {
         // Shims live inside DOTVER_HOME, the one directory dotver owns. Everything
         // below mutates user-owned state and is subject to the opt-out.
@@ -50,37 +53,15 @@ public sealed class EnvironmentBootstrapService : IEnvironmentBootstrapService
 
         var processPathUpdated = EnsureProcessPath();
 
-        // A home that only this process uses (DOTVER_HOME=/tmp/try dotver list)
-        // must not take over a machine that is already set up for another one:
-        // every later shell would source scripts from that directory.
-        var foreignProfiles = new List<string>();
-        var persistedHome = _environment.IsWindows ? _environment.GetUserEnvironmentVariable("DOTVER_HOME") : null;
-        var persistedElsewhere = !string.IsNullOrWhiteSpace(persistedHome) &&
-                                 !string.Equals(persistedHome, _paths.Home, StringComparison.OrdinalIgnoreCase);
+        // Wiring a directory into PATH and shell profiles makes every future
+        // shell run what is in it. DOTVER_HOME is only an environment variable,
+        // so its value alone never earns that (see DecidePersistence).
+        var persistence = DecidePersistence(adoptThisHome, notes);
+        var persistentPathUpdated = _environment.IsWindows
+            ? EnsureWindowsIntegration(profilesUpdated, notes, record, persistence)
+            : EnsureUnixProfiles(profilesUpdated, record, persistence);
 
-        bool persistentPathUpdated;
-        if (persistedElsewhere)
-        {
-            persistentPathUpdated = false;
-            notes.Add(
-                $"This run uses DOTVER_HOME={_paths.Home}, but this user is set up for another DOTVER_HOME ({persistedHome}). " +
-                "PATH, the PowerShell profiles and the user variable were left pointing at that one.");
-        }
-        else
-        {
-            persistentPathUpdated = _environment.IsWindows
-                ? EnsureWindowsIntegration(profilesUpdated, notes, record, foreignProfiles)
-                : EnsureUnixProfiles(profilesUpdated, record, foreignProfiles);
-        }
-
-        if (foreignProfiles.Count > 0)
-        {
-            notes.Add(
-                $"Left untouched, because they are configured for another DOTVER_HOME: {string.Join(", ", foreignProfiles)}. " +
-                "To switch homes, remove the dotver block from those files (or run 'dotver self-uninstall' with the old home) and run dotver again.");
-        }
-
-        EnsureDotVerHome(persistUserVariable: !persistedElsewhere);
+        EnsureDotVerHome(persistUserVariable: persistence.AddNew);
         record.SaveIfChanged(RecordPath);
 
         if (persistentPathUpdated)
@@ -280,13 +261,104 @@ public sealed class EnvironmentBootstrapService : IEnvironmentBootstrapService
         return true;
     }
 
-    private bool EnsureWindowsIntegration(List<string> profilesUpdated, List<string> notes, BootstrapRecord record, List<string> foreignProfiles)
+    /// <param name="AddNew">Add what is missing: new profile blocks, the user PATH entry, the persisted DOTVER_HOME.</param>
+    /// <param name="AdoptForeignBlocks">Rewrite a profile block that points at another home.</param>
+    private readonly record struct Persistence(bool AddNew, bool AdoptForeignBlocks);
+
+    private Persistence DecidePersistence(bool adoptThisHome, List<string> notes)
     {
-        // The user variable already names this home when it was set on purpose:
-        // then a profile block of an older home is adopted instead of left behind.
-        var adoptForeignBlocks = string.Equals(_environment.GetUserEnvironmentVariable("DOTVER_HOME"), _paths.Home, StringComparison.OrdinalIgnoreCase);
-        var pathChanged = EnsureWindowsUserPath(notes);
-        var profilesChanged = EnsureWindowsPowerShellProfiles(profilesUpdated, record, foreignProfiles, adoptForeignBlocks);
+        // 1. A location other users can write to is never persisted, not even on
+        //    request: they could replace the scripts every new shell would source.
+        if (_environment.IsWritableByOthers(_paths.Home))
+        {
+            notes.Add(
+                $"DOTVER_HOME ({_paths.Home}) is in a location other users can write to, so PATH and shell profiles were not pointed at it. " +
+                "Use a directory only you can write to.");
+            return new Persistence(AddNew: false, AdoptForeignBlocks: false);
+        }
+
+        // 2. The user asked for this home to be the configured one.
+        if (adoptThisHome)
+        {
+            return new Persistence(AddNew: true, AdoptForeignBlocks: true);
+        }
+
+        // 3. On Windows the persisted user variable is the authority: when it
+        //    names this home, this IS the configured setup.
+        var persistedHome = _environment.IsWindows ? _environment.GetUserEnvironmentVariable("DOTVER_HOME") : null;
+        if (!string.IsNullOrWhiteSpace(persistedHome) &&
+            string.Equals(persistedHome, _paths.Home, StringComparison.OrdinalIgnoreCase))
+        {
+            return new Persistence(AddNew: true, AdoptForeignBlocks: true);
+        }
+
+        // 4. A machine already set up for another home is left alone: a home
+        //    that only this process uses (DOTVER_HOME=/tmp/try dotver list)
+        //    must not get a foothold, not even in a profile that has no block.
+        if (FindOtherSetup(persistedHome) is { } other)
+        {
+            notes.Add(
+                $"This run uses DOTVER_HOME={_paths.Home}, but this user is set up for another DOTVER_HOME ({other}). " +
+                "PATH, shell profiles and persisted variables were left as they are. " +
+                "To make this home the configured one, run 'dotver doctor --fix' with this DOTVER_HOME.");
+            return new Persistence(AddNew: false, AdoptForeignBlocks: false);
+        }
+
+        return new Persistence(AddNew: true, AdoptForeignBlocks: false);
+    }
+
+    private string? FindOtherSetup(string? persistedHome)
+    {
+        if (!string.IsNullOrWhiteSpace(persistedHome))
+        {
+            return persistedHome;
+        }
+
+        foreach (var profile in CandidateProfiles())
+        {
+            try
+            {
+                var target = ResolveWriteTarget(profile);
+                if (File.Exists(target) && HasForeignBlock(File.ReadAllText(target)))
+                {
+                    return $"the dotver block in {profile}";
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // Unreadable profile: it cannot be edited either.
+            }
+        }
+
+        // The default home exists and is dotver's, while this run uses another.
+        var comparison = _environment.IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var defaultHome = Path.Combine(_environment.HomeDirectory, ".dotver");
+        if (!string.Equals(Path.TrimEndingDirectorySeparator(_paths.Home), defaultHome, comparison) &&
+            (File.Exists(Path.Combine(defaultHome, ".dotver-home")) || File.Exists(Path.Combine(defaultHome, "bootstrap.json"))))
+        {
+            return defaultHome;
+        }
+
+        return null;
+    }
+
+    private bool HasForeignBlock(string content)
+    {
+        var startIdx = content.IndexOf(MarkerStart, StringComparison.Ordinal);
+        var endIdx = startIdx < 0 ? -1 : content.IndexOf(MarkerEnd, startIdx, StringComparison.Ordinal);
+        if (startIdx < 0 || endIdx < 0)
+        {
+            return false;
+        }
+
+        var comparison = _environment.IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return !content[startIdx..endIdx].Contains(_paths.Env, comparison);
+    }
+
+    private bool EnsureWindowsIntegration(List<string> profilesUpdated, List<string> notes, BootstrapRecord record, Persistence persistence)
+    {
+        var pathChanged = persistence.AddNew && EnsureWindowsUserPath(notes);
+        var profilesChanged = EnsureWindowsPowerShellProfiles(profilesUpdated, record, persistence);
         return pathChanged || profilesChanged;
     }
 
@@ -325,7 +397,7 @@ public sealed class EnvironmentBootstrapService : IEnvironmentBootstrapService
             comparison);
     }
 
-    private bool EnsureWindowsPowerShellProfiles(List<string> profilesUpdated, BootstrapRecord record, List<string> foreignProfiles, bool adoptForeignBlocks)
+    private bool EnsureWindowsPowerShellProfiles(List<string> profilesUpdated, BootstrapRecord record, Persistence persistence)
     {
         var profiles = new[]
         {
@@ -337,7 +409,7 @@ public sealed class EnvironmentBootstrapService : IEnvironmentBootstrapService
         var snippet = _shimService.RenderEnvSnippet(ShellKind.PowerShell);
         foreach (var profile in profiles)
         {
-            if (EnsureProfileContains(profile, snippet, record, foreignProfiles, adoptForeignBlocks))
+            if (EnsureProfileContains(profile, snippet, record, persistence))
             {
                 profilesUpdated.Add(profile);
                 changed = true;
@@ -347,7 +419,7 @@ public sealed class EnvironmentBootstrapService : IEnvironmentBootstrapService
         return changed;
     }
 
-    private bool EnsureUnixProfiles(List<string> profilesUpdated, BootstrapRecord record, List<string> foreignProfiles)
+    private bool EnsureUnixProfiles(List<string> profilesUpdated, BootstrapRecord record, Persistence persistence)
     {
         var targets = new List<string>
         {
@@ -369,7 +441,7 @@ public sealed class EnvironmentBootstrapService : IEnvironmentBootstrapService
         {
             var sourceSnippet = _shimService.RenderEnvSnippet(
                 profile.EndsWith("config.fish", StringComparison.OrdinalIgnoreCase) ? ShellKind.Fish : ShellKind.Bash);
-            if (EnsureProfileContains(profile, sourceSnippet, record, foreignProfiles, adoptForeignBlocks: false))
+            if (EnsureProfileContains(profile, sourceSnippet, record, persistence))
             {
                 profilesUpdated.Add(profile);
                 changed = true;
@@ -379,7 +451,7 @@ public sealed class EnvironmentBootstrapService : IEnvironmentBootstrapService
         return changed;
     }
 
-    private bool EnsureProfileContains(string profile, string sourceSnippet, BootstrapRecord record, List<string> foreignProfiles, bool adoptForeignBlocks)
+    private bool EnsureProfileContains(string profile, string sourceSnippet, BootstrapRecord record, Persistence persistence)
     {
         var block = $"{MarkerStart}{Environment.NewLine}{sourceSnippet}{Environment.NewLine}{MarkerEnd}{Environment.NewLine}";
 
@@ -416,9 +488,8 @@ public sealed class EnvironmentBootstrapService : IEnvironmentBootstrapService
                 // A block that points at a different home belongs to another
                 // dotver setup: rewriting it would redirect every future shell.
                 var comparison = _environment.IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-                if (!adoptForeignBlocks && !currentBlock.Contains(_paths.Env, comparison))
+                if (!persistence.AdoptForeignBlocks && !currentBlock.Contains(_paths.Env, comparison))
                 {
-                    foreignProfiles.Add(profile);
                     return false;
                 }
 
@@ -430,6 +501,12 @@ public sealed class EnvironmentBootstrapService : IEnvironmentBootstrapService
         // The block was added once and is gone now: the user removed it on
         // purpose, so never re-add it behind their back.
         if (record.Contains(profile))
+        {
+            return false;
+        }
+
+        // Nothing new unless this home has earned it (see DecidePersistence).
+        if (!persistence.AddNew)
         {
             return false;
         }

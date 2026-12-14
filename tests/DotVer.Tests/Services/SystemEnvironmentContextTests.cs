@@ -5,6 +5,36 @@ namespace DotVer.Tests;
 public sealed class SystemEnvironmentContextTests
 {
     [Fact]
+    public void IsWritableByOthers_FollowsTheModeOfTheDirectoryAndItsAncestors()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return; // Unix permission bits only
+        }
+
+        var root = Path.Combine(Path.GetTempPath(), "dotver-tests", Guid.NewGuid().ToString("N"));
+        var ownerOnly = Directory.CreateDirectory(Path.Combine(root, "private")).FullName;
+        var open = Directory.CreateDirectory(Path.Combine(root, "open")).FullName;
+        try
+        {
+            File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(ownerOnly, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(open, (UnixFileMode)511); // rwxrwxrwx
+            var context = new SystemEnvironmentContext();
+
+            // A world-writable ancestor is enough, even for a path that does not exist yet:
+            // whoever can write there can create the rest of it.
+            Assert.True(context.IsWritableByOthers(Path.Combine(open, "not-created-yet", "home")));
+            // A path whose whole chain only its owner can write to does not count.
+            Assert.False(context.IsWritableByOthers(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public void EntryAssemblyPath_IsNeverEmpty()
     {
         var context = new SystemEnvironmentContext();

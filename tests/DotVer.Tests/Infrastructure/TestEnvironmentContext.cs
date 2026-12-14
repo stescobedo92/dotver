@@ -31,6 +31,12 @@ internal sealed class TestEnvironmentContext : IEnvironmentContext
     /// <summary>True simulates the self-contained single-file binary (release asset, npm, WinGet).</summary>
     public bool IsSingleFileExecutable { get; set; }
 
+    /// <summary>Directories that other users of the machine can write to (e.g. /tmp).</summary>
+    public List<string> SharedLocations { get; } = [];
+
+    public bool IsWritableByOthers(string path) =>
+        SharedLocations.Any(shared => path.StartsWith(shared, StringComparison.OrdinalIgnoreCase));
+
     public IReadOnlyList<string> GetPathEntries()
     {
         if (!_variables.TryGetValue("PATH", out var value) || string.IsNullOrWhiteSpace(value))

@@ -39,7 +39,9 @@ public sealed class DoctorService : IDoctorService
         var fixes = new List<string>();
 
         var shimsWereMissing = FindShim() is null;
-        var bootstrap = await _bootstrapService.EnsureConfiguredAsync(cancellationToken).ConfigureAwait(false);
+        // The one command the user runs to (re)configure the environment on
+        // purpose: this home becomes the configured one.
+        var bootstrap = await _bootstrapService.EnsureConfiguredAsync(adoptThisHome: true, cancellationToken).ConfigureAwait(false);
         if (shimsWereMissing || bootstrap.PersistentPathUpdated || bootstrap.ProcessPathUpdated || bootstrap.ProfilesUpdated.Count > 0)
         {
             fixes.Add($"Environment reconfigured (shims: {TerminalText.Sanitize(bootstrap.ShimsDirectory)}).");
