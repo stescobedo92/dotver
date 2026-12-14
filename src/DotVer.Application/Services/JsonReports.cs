@@ -230,7 +230,9 @@ public static class JsonReports
                 ["removeUserPathEntry"] = plan.RemoveUserPathEntry,
                 ["removeUserVariables"] = plan.RemoveUserVariables,
                 ["binaryPath"] = plan.BinaryPath,
-                ["binaryRemovalHint"] = plan.BinaryRemovalHint
+                ["binaryRemovalHint"] = plan.BinaryRemovalHint,
+                ["leftInPlace"] = Strings(plan.LeftInPlace),
+                ["refusal"] = plan.Refusal
             },
             ["profilesCleaned"] = Strings(outcome.Environment?.ProfilesCleaned ?? []),
             ["userPathUpdated"] = outcome.Environment?.UserPathUpdated ?? false,

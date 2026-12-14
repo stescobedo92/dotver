@@ -12,13 +12,22 @@ public interface ISelfUninstallService
 
 /// <summary>
 /// Reverses everything dotver did to the machine: profile blocks, the user
-/// PATH entry and DOTVER_HOME on Windows, and ~/.dotver itself (optionally
-/// keeping the SDK payloads). The binary is left for the user or the package
-/// manager that installed it, because a running image cannot delete itself.
+/// PATH entry and DOTVER_HOME on Windows, and what dotver created under
+/// DOTVER_HOME (optionally keeping the SDK payloads). The binary is left for
+/// the user or the package manager that installed it, because a running image
+/// cannot delete itself.
+///
+/// DOTVER_HOME is only an environment variable, so its value is never enough
+/// to decide what gets erased: the directory must be one dotver set up (the
+/// default ~/.dotver, or one carrying dotver's marker), it must not be a
+/// filesystem root or the user profile, and only the entries dotver itself
+/// creates are deleted. Anything else found there is left in place.
 /// </summary>
 public sealed class SelfUninstallService : ISelfUninstallService
 {
-    private static readonly string[] KeptWithSdks = ["installs", "runtimes"];
+    private static readonly string[] SdkDirectories = ["installs", "runtimes"];
+    private static readonly string[] OwnedDirectories = ["installs", "runtimes", "shims", "env", "cache", "hooks"];
+    private static readonly string[] OwnedFiles = ["config.json", "config.json.bak", "tools.json", "bootstrap.json", ".dotver-home"];
 
     private readonly DotVerPaths _paths;
     private readonly IEnvironmentContext _environment;
@@ -31,29 +40,46 @@ public sealed class SelfUninstallService : ISelfUninstallService
         _bootstrap = bootstrap;
     }
 
+    private StringComparison PathComparison =>
+        _environment.IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
     public Task<SelfUninstallPlan> PlanAsync(bool keepSdks, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
         var directories = new List<string>();
         var files = new List<string>();
-        if (Directory.Exists(_paths.Home))
+        var leftInPlace = new List<string>();
+        var refusal = RefusalFor(_paths.Home);
+        if (refusal is null && Directory.Exists(_paths.Home))
         {
-            if (!keepSdks)
+            var comparer = _environment.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            foreach (var entry in Directory.EnumerateFileSystemEntries(_paths.Home).OrderBy(static e => e, StringComparer.Ordinal))
             {
-                directories.Add(_paths.Home);
-            }
-            else
-            {
-                foreach (var entry in Directory.EnumerateFileSystemEntries(_paths.Home).OrderBy(static e => e, StringComparer.Ordinal))
+                var name = Path.GetFileName(entry);
+                var isDirectory = Directory.Exists(entry);
+                if (isDirectory && OwnedDirectories.Contains(name, comparer))
                 {
-                    if (KeptWithSdks.Contains(Path.GetFileName(entry), StringComparer.OrdinalIgnoreCase))
+                    if (!keepSdks || !SdkDirectories.Contains(name, comparer))
                     {
-                        continue;
+                        directories.Add(entry);
                     }
-
-                    (Directory.Exists(entry) ? directories : files).Add(entry);
                 }
+                else if (!isDirectory && OwnedFiles.Contains(name, comparer))
+                {
+                    files.Add(entry);
+                }
+                else
+                {
+                    leftInPlace.Add(entry);
+                }
+            }
+
+            // Nothing foreign inside and nothing to keep: the directory itself goes.
+            if (!keepSdks && leftInPlace.Count == 0)
+            {
+                directories = [_paths.Home];
+                files = [];
             }
         }
 
@@ -78,12 +104,20 @@ public sealed class SelfUninstallService : ISelfUninstallService
             removePath,
             removeVariables,
             binary,
-            BinaryRemovalHint(binary)));
+            BinaryRemovalHint(binary),
+            leftInPlace,
+            refusal));
     }
 
     public async Task<SelfUninstallOutcome> UninstallAsync(bool keepSdks, CancellationToken cancellationToken)
     {
         var plan = await PlanAsync(keepSdks, cancellationToken).ConfigureAwait(false);
+        if (plan.Refusal is not null)
+        {
+            // Before anything is touched: not the profiles, not the PATH.
+            throw new InvalidOperationException(plan.Refusal);
+        }
+
         var removal = await _bootstrap.RemoveAsync(cancellationToken).ConfigureAwait(false);
 
         var deleted = new List<string>();
@@ -114,7 +148,48 @@ public sealed class SelfUninstallService : ISelfUninstallService
             }
         }
 
+        // Children were removed one by one: drop the home too once it is empty.
+        try
+        {
+            if (Directory.Exists(_paths.Home) && !Directory.EnumerateFileSystemEntries(_paths.Home).Any())
+            {
+                Directory.Delete(_paths.Home);
+                deleted.Add(_paths.Home);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            errors.Add($"{TerminalText.Sanitize(_paths.Home)}: {TerminalText.Sanitize(exception.Message)}");
+        }
+
         return new SelfUninstallOutcome(plan, Executed: true, removal, deleted, errors);
+    }
+
+    private string? RefusalFor(string home)
+    {
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(home));
+        var shown = TerminalText.Sanitize(full);
+        var root = Path.GetPathRoot(full);
+        if (root is not null && string.Equals(Path.TrimEndingDirectorySeparator(root), full, PathComparison))
+        {
+            return $"DOTVER_HOME is '{shown}', a filesystem root; refusing to uninstall from it. Remove dotver's files there yourself.";
+        }
+
+        var userHome = Path.TrimEndingDirectorySeparator(Path.GetFullPath(_environment.HomeDirectory));
+        if (string.Equals(full, userHome, PathComparison) ||
+            userHome.StartsWith(full + Path.DirectorySeparatorChar, PathComparison))
+        {
+            return $"DOTVER_HOME is '{shown}', which is your home directory or contains it; refusing to uninstall from it. Remove dotver's files there yourself.";
+        }
+
+        var isDefaultHome = string.Equals(full, Path.Combine(userHome, ".dotver"), PathComparison);
+        if (!isDefaultHome && Directory.Exists(full) && !File.Exists(_paths.HomeMarker))
+        {
+            return $"DOTVER_HOME is '{shown}', and dotver never set that directory up (it has no {Path.GetFileName(_paths.HomeMarker)} marker); refusing to delete anything in it. " +
+                   "Check the DOTVER_HOME variable, or remove the directory yourself if it really is a dotver home.";
+        }
+
+        return null;
     }
 
     // A link or junction at any of these paths is removed as a link, never
@@ -136,14 +211,11 @@ public sealed class SelfUninstallService : ISelfUninstallService
         Directory.Delete(directory, recursive: true);
     }
 
-    private bool IsShims(string entry)
-    {
-        var comparison = _environment.IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        return string.Equals(
+    private bool IsShims(string entry) =>
+        string.Equals(
             entry.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
             _paths.Shims.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
-            comparison);
-    }
+            PathComparison);
 
     private static string BinaryRemovalHint(string binary)
     {

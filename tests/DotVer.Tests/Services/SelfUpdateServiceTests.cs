@@ -166,6 +166,33 @@ public sealed class SelfUpdateServiceTests
         Assert.Equal(["someone-else/dotver-fork"], feed.Requests.Distinct());
     }
 
+    // The process is called dotver in all of these, but a package manager owns
+    // the file: replacing it would bypass that manager's own integrity record.
+    [Theory]
+    [InlineData("node_modules/dotver/vendor/dotver", "npm")]
+    [InlineData(".dotnet/tools/dotver", "dotnet tool update")]
+    [InlineData("AppData/Local/Microsoft/WinGet/Packages/DotVer.DotVer_x/dotver", "winget upgrade")]
+    public async Task Check_ForAPackageManagerInstall_CannotSelfUpdateAndNamesTheManager(string relativePath, string expectedHint)
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var processPath = Path.Combine(sandbox.Root, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(processPath)!);
+        File.WriteAllText(processPath, "installed by a package manager");
+        var variables = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { ["PATH"] = string.Empty };
+        var environment = new TestEnvironmentContext(Path.Combine(sandbox.Root, "home"), sandbox.Root, processPath, variables, TestPlatform.Linux)
+        {
+            ProductVersion = "0.3.0"
+        };
+        var service = new SelfUpdateService(FeedWith("v0.4.0", ("dotver-linux-x64", "new")), environment);
+
+        var check = await service.CheckAsync(version: null, CancellationToken.None);
+
+        Assert.False(check.CanSelfUpdate);
+        Assert.Contains(expectedHint, check.Reason, StringComparison.OrdinalIgnoreCase);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.UpdateAsync(version: null, CancellationToken.None));
+        Assert.Equal("installed by a package manager", File.ReadAllText(processPath));
+    }
+
     private static FakeReleaseFeed FeedWith(string tag, params (string Name, string Content)[] assets)
     {
         var feed = new FakeReleaseFeed();

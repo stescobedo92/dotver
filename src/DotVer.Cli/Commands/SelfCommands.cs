@@ -123,7 +123,13 @@ internal sealed class SelfUninstallCommand : AsyncCommandBase<SelfUninstallSetti
             if (settings.Json)
             {
                 global::System.Console.Out.WriteLine(JsonReports.ForSelfUninstall(new SelfUninstallOutcome(plan, Executed: false, null, [], [])));
-                return 0;
+                return plan.Refusal is null ? 0 : 1;
+            }
+
+            if (plan.Refusal is not null)
+            {
+                Console.MarkupLine($"[red]Refused:[/] {Markup.Escape(TerminalText.Sanitize(plan.Refusal))}");
+                return 1;
             }
 
             RenderPlan(plan);
@@ -164,6 +170,11 @@ internal sealed class SelfUninstallCommand : AsyncCommandBase<SelfUninstallSetti
             Console.MarkupLine($"[red]Error:[/] {Markup.Escape(error)}");
         }
 
+        foreach (var entry in outcome.Plan.LeftInPlace)
+        {
+            Console.MarkupLine($"[yellow]Kept[/] {Markup.Escape(TerminalText.Sanitize(entry))} [grey](not created by dotver)[/]");
+        }
+
         foreach (var note in outcome.Environment?.Notes ?? [])
         {
             Console.MarkupLine($"[grey]-[/] {Markup.Escape(TerminalText.Sanitize(note))}");
@@ -201,6 +212,11 @@ internal sealed class SelfUninstallCommand : AsyncCommandBase<SelfUninstallSetti
         foreach (var file in plan.FilesToDelete)
         {
             table.AddRow(new Text("delete file"), new Text(TerminalText.Sanitize(file)));
+        }
+
+        foreach (var entry in plan.LeftInPlace)
+        {
+            table.AddRow(new Text("keep (not created by dotver)"), new Text(TerminalText.Sanitize(entry)));
         }
 
         table.AddRow(new Text("binary (manual)"), new Text(TerminalText.Sanitize(plan.BinaryRemovalHint)));

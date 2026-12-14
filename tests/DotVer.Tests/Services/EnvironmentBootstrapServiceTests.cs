@@ -59,6 +59,78 @@ public sealed class EnvironmentBootstrapServiceTests
     }
 
     [Fact]
+    public async Task UnixBootstrap_WithAOneOffHome_LeavesTheConfiguredProfilesAlone()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        await new EnvironmentBootstrapService(paths, environment, new ShimService(paths, environment)).EnsureConfiguredAsync(CancellationToken.None);
+        var bashrc = Path.Combine(environment.HomeDirectory, ".bashrc");
+        var configured = File.ReadAllText(bashrc);
+
+        // `DOTVER_HOME=/tmp/try dotver list`, once, on a machine that is already set up.
+        environment.SetUserEnvironmentVariable("DOTVER_HOME", Path.Combine(sandbox.Root, "tmp", "try"));
+        var temporary = DotVerPaths.From(environment);
+        var result = await new EnvironmentBootstrapService(temporary, environment, new ShimService(temporary, environment))
+            .EnsureConfiguredAsync(CancellationToken.None);
+
+        // Every later shell would otherwise source scripts from the temporary directory.
+        Assert.Equal(configured, File.ReadAllText(bashrc));
+        Assert.Empty(result.ProfilesUpdated);
+        Assert.Contains(result.Notes, note => note.Contains("another DOTVER_HOME", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task WindowsBootstrap_WithAOneOffHome_LeavesThePersistedSetupAlone()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        await new EnvironmentBootstrapService(paths, environment, new ShimService(paths, environment)).EnsureConfiguredAsync(CancellationToken.None);
+        var profile = Path.Combine(environment.DocumentsDirectory, "PowerShell", "Microsoft.PowerShell_profile.ps1");
+        var configuredProfile = File.ReadAllText(profile);
+        // The persisted (registry) values stay what the first setup wrote...
+        environment.PersistedUserVariables["DOTVER_HOME"] = paths.Home;
+        environment.PersistedUserVariables["PATH"] = environment.GetUserEnvironmentVariable("PATH");
+
+        // ...while this one process runs with a temporary home.
+        environment.SetUserEnvironmentVariable("DOTVER_NO_CACHE", "1");
+        var processOnly = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { ["DOTVER_HOME"] = Path.Combine(sandbox.Root, "tmp", "try") };
+        var temporary = DotVerPaths.From(new OverlayEnvironment(environment, processOnly));
+        var overlay = new OverlayEnvironment(environment, processOnly);
+        var result = await new EnvironmentBootstrapService(temporary, overlay, new ShimService(temporary, overlay))
+            .EnsureConfiguredAsync(CancellationToken.None);
+
+        Assert.Equal(paths.Home, environment.PersistedUserVariables["DOTVER_HOME"]);
+        Assert.DoesNotContain(temporary.Shims, environment.PersistedUserVariables["PATH"]!, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(configuredProfile, File.ReadAllText(profile));
+        Assert.False(result.PersistentPathUpdated);
+        Assert.Contains(result.Notes, note => note.Contains("another DOTVER_HOME", StringComparison.Ordinal));
+    }
+
+    /// <summary>The same machine, with some process-only variables on top.</summary>
+    private sealed class OverlayEnvironment(TestEnvironmentContext inner, Dictionary<string, string?> processOnly) : DotVer.Application.IEnvironmentContext
+    {
+        public string HomeDirectory => inner.HomeDirectory;
+        public string DocumentsDirectory => inner.DocumentsDirectory;
+        public string CurrentDirectory => inner.CurrentDirectory;
+        public string ProcessPath => inner.ProcessPath;
+        public string EntryAssemblyPath => inner.EntryAssemblyPath;
+        public bool IsWindows => inner.IsWindows;
+        public bool IsLinux => inner.IsLinux;
+        public bool IsMacOS => inner.IsMacOS;
+        public string RuntimeArchitecture => inner.RuntimeArchitecture;
+        public bool IsSingleFileExecutable => inner.IsSingleFileExecutable;
+        public string ProductVersion => inner.ProductVersion;
+        public IReadOnlyList<string> GetPathEntries() => inner.GetPathEntries();
+        public IReadOnlyList<string> GetKnownDotnetRoots() => inner.GetKnownDotnetRoots();
+        public string? GetEnvironmentVariable(string name) => processOnly.TryGetValue(name, out var value) ? value : inner.GetEnvironmentVariable(name);
+        public string? GetUserEnvironmentVariable(string name) => inner.GetUserEnvironmentVariable(name);
+        public void SetUserEnvironmentVariable(string name, string value) => inner.SetUserEnvironmentVariable(name, value);
+        public void DeleteUserEnvironmentVariable(string name) => inner.DeleteUserEnvironmentVariable(name);
+    }
+
+    [Fact]
     public async Task UnixBootstrap_DoesNotReAddSnippetTheUserRemoved()
     {
         using var sandbox = new TestSandbox(TestPlatform.Linux);

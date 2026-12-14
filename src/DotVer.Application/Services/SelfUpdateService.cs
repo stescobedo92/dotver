@@ -178,6 +178,15 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
             return (false, $"self-update only works for the standalone dotver binary; this process is '{TerminalText.Sanitize(processName)}' (for example 'dotnet dotver.dll'). Update dotver the way it was installed.");
         }
 
+        // The process is called dotver in these cases too, but the file belongs
+        // to a package manager with its own integrity record (the SHA-256 pinned
+        // in the npm tarball, the NuGet package, the WinGet manifest). Replacing
+        // it here would swap that for a checksum published next to the binary.
+        if (PackageManagerHint(executable) is { } hint)
+        {
+            return (false, $"This dotver was installed by a package manager; update it with: {hint}");
+        }
+
         if (assetName is null)
         {
             return (false, $"No release asset is published for this platform ({_environment.RuntimeArchitecture}).");
@@ -189,6 +198,27 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
         }
 
         return (true, null);
+    }
+
+    private static string? PackageManagerHint(string executable)
+    {
+        var path = executable.Replace('\\', '/');
+        if (path.Contains("/node_modules/", StringComparison.OrdinalIgnoreCase))
+        {
+            return "npm install -g dotver@latest";
+        }
+
+        if (path.Contains("/.dotnet/tools/", StringComparison.OrdinalIgnoreCase))
+        {
+            return "dotnet tool update -g dotver";
+        }
+
+        if (path.Contains("/WinGet/", StringComparison.OrdinalIgnoreCase))
+        {
+            return "winget upgrade DotVer.DotVer";
+        }
+
+        return null;
     }
 
     private string? AssetNameForHost()

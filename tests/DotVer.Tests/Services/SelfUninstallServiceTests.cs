@@ -51,6 +51,76 @@ public sealed class SelfUninstallServiceTests
     }
 
     [Fact]
+    public async Task Uninstall_RefusesADirectoryThatDotverNeverSetUp()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        // DOTVER_HOME pointing at a directory shared with other things: nothing
+        // dotver wrote, no marker. Its content must survive `self-uninstall --yes`.
+        var shared = sandbox.CreateDirectory("tools");
+        File.WriteAllText(Path.Combine(shared, "notes.txt"), "mine");
+        Directory.CreateDirectory(Path.Combine(shared, "installs", "something-else"));
+        environment.SetUserEnvironmentVariable("DOTVER_HOME", shared);
+        var paths = DotVerPaths.From(environment);
+        var bootstrap = new EnvironmentBootstrapService(paths, environment, new ShimService(paths, environment));
+        var service = new SelfUninstallService(paths, environment, bootstrap);
+
+        var plan = await service.PlanAsync(keepSdks: false, CancellationToken.None);
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => service.UninstallAsync(keepSdks: false, CancellationToken.None));
+
+        Assert.NotNull(plan.Refusal);
+        Assert.Empty(plan.DirectoriesToDelete);
+        Assert.Empty(plan.FilesToDelete);
+        Assert.Contains("DOTVER_HOME", exception.Message, StringComparison.Ordinal);
+        Assert.Equal("mine", File.ReadAllText(Path.Combine(shared, "notes.txt")));
+        Assert.True(Directory.Exists(Path.Combine(shared, "installs", "something-else")));
+    }
+
+    [Fact]
+    public async Task Uninstall_RefusesTheUserProfileItself_EvenWithAMarker()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        environment.SetUserEnvironmentVariable("DOTVER_HOME", environment.HomeDirectory);
+        var paths = DotVerPaths.From(environment);
+        var bootstrap = new EnvironmentBootstrapService(paths, environment, new ShimService(paths, environment));
+        await bootstrap.EnsureConfiguredAsync(CancellationToken.None);
+        File.WriteAllText(Path.Combine(environment.HomeDirectory, "document.txt"), "mine");
+        var service = new SelfUninstallService(paths, environment, bootstrap);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => service.UninstallAsync(keepSdks: false, CancellationToken.None));
+
+        Assert.Equal("mine", File.ReadAllText(Path.Combine(environment.HomeDirectory, "document.txt")));
+        Assert.True(Directory.Exists(environment.HomeDirectory));
+    }
+
+    [Fact]
+    public async Task Uninstall_LeavesEntriesItDidNotCreate()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        var bootstrap = new EnvironmentBootstrapService(paths, environment, new ShimService(paths, environment));
+        await bootstrap.EnsureConfiguredAsync(CancellationToken.None);
+        File.WriteAllText(Path.Combine(paths.Home, "my-notes.txt"), "mine");
+        Directory.CreateDirectory(Path.Combine(paths.Home, "backup"));
+        var service = new SelfUninstallService(paths, environment, bootstrap);
+
+        var outcome = await service.UninstallAsync(keepSdks: false, CancellationToken.None);
+
+        Assert.Empty(outcome.Errors);
+        Assert.False(Directory.Exists(paths.Shims));
+        Assert.False(Directory.Exists(paths.Env));
+        Assert.Equal("mine", File.ReadAllText(Path.Combine(paths.Home, "my-notes.txt")));
+        Assert.True(Directory.Exists(Path.Combine(paths.Home, "backup")));
+        Assert.Equal(
+            [Path.Combine(paths.Home, "backup"), Path.Combine(paths.Home, "my-notes.txt")],
+            outcome.Plan.LeftInPlace.OrderBy(static path => path, StringComparer.Ordinal));
+    }
+
+    [Fact]
     public async Task Plan_IsADryRunThatChangesNothing()
     {
         using var sandbox = new TestSandbox(TestPlatform.Linux);

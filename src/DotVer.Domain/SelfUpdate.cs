@@ -36,7 +36,13 @@ public sealed record SelfUninstallPlan(
     bool RemoveUserPathEntry,
     bool RemoveUserVariables,
     string BinaryPath,
-    string BinaryRemovalHint);
+    string BinaryRemovalHint,
+    IReadOnlyList<string>? LeftInPlaceEntries = null,
+    string? Refusal = null)
+{
+    /// <summary>Entries of DOTVER_HOME that dotver did not create and therefore keeps.</summary>
+    public IReadOnlyList<string> LeftInPlace => LeftInPlaceEntries ?? [];
+}
 
 public sealed record SelfUninstallOutcome(
     SelfUninstallPlan Plan,

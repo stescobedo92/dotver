@@ -19,6 +19,10 @@ public sealed class ShimService : IShimService
 
         Directory.CreateDirectory(_paths.Shims);
         Directory.CreateDirectory(_paths.Env);
+        if (!File.Exists(_paths.HomeMarker))
+        {
+            File.WriteAllText(_paths.HomeMarker, "This directory is managed by dotver. `dotver self-uninstall` removes what dotver created in it." + Environment.NewLine);
+        }
 
         var files = new List<string>();
         var launcher = BuildLauncher();

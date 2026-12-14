@@ -67,7 +67,17 @@ internal sealed class TestEnvironmentContext : IEnvironmentContext
 
     public string? GetEnvironmentVariable(string name) => _variables.TryGetValue(name, out var value) ? value : null;
 
-    public string? GetUserEnvironmentVariable(string name) => _variables.TryGetValue(name, out var value) ? value : null;
+    /// <summary>
+    /// User-scope values that differ from the process environment (e.g. a
+    /// persisted DOTVER_HOME while this run uses a temporary one). A name that
+    /// is not listed here reads and writes the shared store, as before.
+    /// </summary>
+    public Dictionary<string, string?> PersistedUserVariables { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public string? GetUserEnvironmentVariable(string name) =>
+        PersistedUserVariables.TryGetValue(name, out var persisted)
+            ? persisted
+            : _variables.TryGetValue(name, out var value) ? value : null;
 
     /// <summary>Number of persistent (user-scope) variable writes, to assert idempotency.</summary>
     public int UserVariableWrites { get; private set; }
@@ -75,12 +85,23 @@ internal sealed class TestEnvironmentContext : IEnvironmentContext
     public void SetUserEnvironmentVariable(string name, string value)
     {
         UserVariableWrites++;
+        if (PersistedUserVariables.ContainsKey(name))
+        {
+            PersistedUserVariables[name] = value;
+            return;
+        }
+
         _variables[name] = value;
     }
 
     public void DeleteUserEnvironmentVariable(string name)
     {
         UserVariableWrites++;
+        if (PersistedUserVariables.Remove(name))
+        {
+            return;
+        }
+
         _variables.Remove(name);
     }
 }

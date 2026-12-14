@@ -10,6 +10,14 @@ public sealed record DotVerPaths(
     string Env)
 {
     public string ManagedRuntimes => Path.Combine(Home, "runtimes");
+
+    /// <summary>
+    /// Written the first time dotver sets this directory up. `self-uninstall`
+    /// only deletes inside a directory that carries it (or the default
+    /// ~/.dotver): DOTVER_HOME is just an environment variable, and a wrong
+    /// value must not decide what gets erased.
+    /// </summary>
+    public string HomeMarker => Path.Combine(Home, ".dotver-home");
     public static DotVerPaths From(IEnvironmentContext environment)
     {
         var home = environment.GetEnvironmentVariable("DOTVER_HOME");
