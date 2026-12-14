@@ -40,6 +40,16 @@ public sealed class SystemEnvironmentContextTests
             Directory.CreateSymbolicLink(link, inner);
             Assert.True(context.IsWritableByOthers(Path.Combine(link, "home")));
 
+            // Two hops: a private link to a second link that lives in the
+            // world-writable directory and points back to a private place.
+            // Start and end are private; the middle link can be replaced.
+            var real = Directory.CreateDirectory(Path.Combine(privateBase, "real")).FullName;
+            var middle = Path.Combine(open, "middle");
+            Directory.CreateSymbolicLink(middle, real);
+            var first = Path.Combine(privateBase, "first");
+            Directory.CreateSymbolicLink(first, middle);
+            Assert.True(context.IsWritableByOthers(Path.Combine(first, "home")));
+
             // Group-writable is only fine for the user's own private group (gid == uid).
             var groupWritable = Directory.CreateDirectory(Path.Combine(privateBase, "group")).FullName;
             File.SetUnixFileMode(groupWritable, (UnixFileMode)509); // rwxrwxr-x
@@ -71,9 +81,14 @@ public sealed class SystemEnvironmentContextTests
         }
 
         var context = new SystemEnvironmentContext();
-        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "dotver-tests", Guid.NewGuid().ToString("N")));
+        // Under the user profile, whose chain only its owner can change. (The temp
+        // directory may itself be shared, which would make every case below true.)
+        var root = Directory.CreateDirectory(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotver-test-" + Guid.NewGuid().ToString("N")));
         try
         {
+            Assert.False(context.IsWritableByOthers(Path.Combine(root.FullName, "home")));
+
             var open = root.CreateSubdirectory("open");
             var security = open.GetAccessControl();
             security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
@@ -88,8 +103,21 @@ public sealed class SystemEnvironmentContextTests
             Assert.True(context.IsWritableByOthers(open.FullName));
             // ...and whatever gets created in it inherits that.
             Assert.True(context.IsWritableByOthers(Path.Combine(open.FullName, "not-created-yet")));
-            // The default home lives in the user profile, which only its owner can write to.
-            Assert.False(context.IsWritableByOthers(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotver")));
+
+            // A protected directory (no inheritance, owner only) under that one:
+            // its own ACL is clean, but every local user may delete or rename
+            // its parent, and with it what the path leads to.
+            var guarded = open.CreateSubdirectory("guarded");
+            var guardedSecurity = new System.Security.AccessControl.DirectorySecurity();
+            guardedSecurity.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            guardedSecurity.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                System.Security.Principal.WindowsIdentity.GetCurrent().User!,
+                System.Security.AccessControl.FileSystemRights.FullControl,
+                System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+                System.Security.AccessControl.PropagationFlags.None,
+                System.Security.AccessControl.AccessControlType.Allow));
+            guarded.SetAccessControl(guardedSecurity);
+            Assert.True(context.IsWritableByOthers(guarded.FullName));
         }
         finally
         {

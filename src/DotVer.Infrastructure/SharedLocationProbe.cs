@@ -50,8 +50,11 @@ internal static partial class SharedLocationProbe
 
                     if (current.LinkTarget is not null)
                     {
-                        // Follow the link as well: its target is where the data really lives.
-                        var target = current.ResolveLinkTarget(returnFinalTarget: true)
+                        // Follow the link as well, ONE hop at a time: its target is
+                        // where the data really lives, and a link in the middle of a
+                        // chain sits in a directory that has to be examined too.
+                        // Cycles end at the `seen` set and the component budget.
+                        var target = current.ResolveLinkTarget(returnFinalTarget: false)
                             ?? throw new IOException("Unresolvable link.");
                         pending.Enqueue(target.FullName);
                     }
@@ -105,9 +108,9 @@ internal static partial class SharedLocationProbe
 
         if (TryGetOwner(directory) is not { } owner)
         {
-            // Ownership is not available on this platform/libc: the mode check
-            // above is what is left.
-            return false;
+            // An older libc without statx: ownership cannot be read, so the one
+            // thing that needs it (whose group this is) is answered strictly.
+            return (mode & UnixFileMode.GroupWrite) != 0;
         }
 
         var user = geteuid();
@@ -134,7 +137,7 @@ internal static partial class SharedLocationProbe
                 var statx = new byte[256];
                 return LinuxStatx(atFdCwd, path, 0, statxUidAndGid, statx) == 0
                     ? (BitConverter.ToUInt32(statx, 20), BitConverter.ToUInt32(statx, 24))
-                    : null;
+                    : throw new IOException("Could not read the owner of a directory.");
             }
 
             if (OperatingSystem.IsMacOS())
@@ -148,15 +151,20 @@ internal static partial class SharedLocationProbe
                     Architecture.Arm64 => MacStat(path, stat),
                     _ => -1
                 };
-                return result == 0 ? (BitConverter.ToUInt32(stat, 16), BitConverter.ToUInt32(stat, 20)) : null;
+                return result == 0
+                    ? (BitConverter.ToUInt32(stat, 16), BitConverter.ToUInt32(stat, 20))
+                    : throw new IOException("Could not read the owner of a directory.");
             }
         }
         catch (Exception exception) when (exception is EntryPointNotFoundException or DllNotFoundException)
         {
-            // An older libc without statx.
+            // The symbol does not exist in this libc: reported as "unknown".
+            // A call that exists and fails is an IOException (shared).
+            return null;
         }
 
-        return null;
+        // Neither Linux nor macOS: nothing here knows this platform's layout.
+        throw new IOException("Directory ownership cannot be read on this platform.");
     }
 
     [LibraryImport("libc", EntryPoint = "statx", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
@@ -189,19 +197,27 @@ internal static partial class SharedLocationProbe
             FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.Delete |
             FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
 
-        // Rights on an ancestor that let someone swap out the child on the path.
+        // Rights on an ancestor that let someone swap out a component of the
+        // path: delete or rename its children, or the ancestor itself (every
+        // component is in turn a child of the one above it).
         const FileSystemRights ReplaceChildRights =
-            FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+            FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
+            FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
 
-        var rules = directory
-            .GetAccessControl(AccessControlSections.Access)
-            .GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier));
+        var security = directory.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
         using var identity = WindowsIdentity.GetCurrent();
 
-        foreach (FileSystemAccessRule rule in rules)
+        // The owner can rewrite the ACL at any time, whatever it says now.
+        if (security.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner ||
+            !IsTrustedPrincipal(owner, identity.User))
+        {
+            return true;
+        }
+
+        foreach (FileSystemAccessRule rule in security.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier)))
         {
             if (rule.AccessControlType != AccessControlType.Allow ||
-                IsTrusted((SecurityIdentifier)rule.IdentityReference, identity.User))
+                IsTrustedGrantee((SecurityIdentifier)rule.IdentityReference, identity.User))
             {
                 continue;
             }
@@ -230,13 +246,20 @@ internal static partial class SharedLocationProbe
         return false;
     }
 
+    // The user and the principals that already control the whole machine.
     [SupportedOSPlatform("windows")]
-    private static bool IsTrusted(SecurityIdentifier sid, SecurityIdentifier? currentUser) =>
+    private static bool IsTrustedPrincipal(SecurityIdentifier sid, SecurityIdentifier? currentUser) =>
         (currentUser is not null && sid.Equals(currentUser)) ||
         sid.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
         sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid) ||
-        // Grants rights to whoever creates a child, i.e. to the owner of that child.
-        sid.IsWellKnown(WellKnownSidType.CreatorOwnerSid) ||
-        sid.IsWellKnown(WellKnownSidType.WinCreatorOwnerRightsSid) ||
         string.Equals(sid.Value, TrustedInstallerSid, StringComparison.Ordinal);
+
+    // In an access entry, CREATOR OWNER / OWNER RIGHTS stand for the owner of
+    // the object, and the owner is checked separately. They are placeholders,
+    // never an owner themselves.
+    [SupportedOSPlatform("windows")]
+    private static bool IsTrustedGrantee(SecurityIdentifier sid, SecurityIdentifier? currentUser) =>
+        IsTrustedPrincipal(sid, currentUser) ||
+        sid.IsWellKnown(WellKnownSidType.CreatorOwnerSid) ||
+        sid.IsWellKnown(WellKnownSidType.WinCreatorOwnerRightsSid);
 }
