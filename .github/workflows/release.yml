@@ -11,10 +11,15 @@ on:
         required: true
         type: string
 
-# Least privilege by default: only the jobs that publish declare contents: write.
+# Least privilege by default: a job only gets more when it declares it.
 # Every action is pinned to a commit SHA (the tag it corresponds to is in the comment).
 permissions:
   contents: read
+
+# One run per version: a second one waits instead of racing the first.
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   setup:
@@ -25,6 +30,8 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       assembly_version: ${{ steps.ver.outputs.assembly_version }}
       tag: ${{ steps.ver.outputs.tag }}
+      sha: ${{ steps.ver.outputs.sha }}
+      prerelease: ${{ steps.ver.outputs.prerelease }}
     steps:
       - name: Determine version
         id: ver
@@ -50,9 +57,16 @@ jobs:
           fi
           # Assembly/File versions accept numeric components only.
           ASSEMBLY_VERSION="$(echo "$VERSION" | cut -d- -f1 | cut -d+ -f1)"
+          PRERELEASE=false
+          if [[ $VERSION == *-* ]]; then PRERELEASE=true; fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "assembly_version=$ASSEMBLY_VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          # The commit is resolved ONCE, here. Every later job checks out this
+          # SHA, not the tag name: a tag moved while the run is in flight can
+          # no longer make the jobs build different commits.
+          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: github.event_name == 'workflow_dispatch'
@@ -69,8 +83,33 @@ jobs:
           git tag "$TAG"
           git push origin "$TAG"
 
-  publish-binaries:
+  # A release is never cut from a commit whose tests do not pass.
+  test:
     needs: setup
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.setup.outputs.sha }}
+          persist-credentials: false
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Test
+        run: dotnet test DotVer.slnx --configuration Release
+
+      - name: npm installer tests
+        run: node --test packaging/npm/test/install.test.mjs
+
+  publish-binaries:
+    needs: [setup, test]
+    permissions:
+      contents: read
+      id-token: write     # signs the provenance attestation (keyless, via Sigstore)
+      attestations: write # stores it with the repository
     strategy:
       fail-fast: false
       matrix:
@@ -97,7 +136,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.setup.outputs.tag }}
+          ref: ${{ needs.setup.outputs.sha }}
+          persist-credentials: false
 
       - name: Setup .NET
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
@@ -129,6 +169,16 @@ jobs:
             Compress-Archive -Path "artifacts/publish/${{ matrix.rid }}/${{ matrix.binary }}" -DestinationPath "artifacts/release/dotver-win-x64-portable.zip" -Force
           }
 
+      # checksums.txt is published in the same release as the binaries, so it
+      # detects a corrupted download but not a replaced asset. The attestation
+      # is the independent proof: it binds each file's digest to this workflow
+      # run and commit, and is verified with
+      #   gh attestation verify <file> --repo <owner>/<repo>
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/release/dotver-*
+
       - name: Compute SHA256
         shell: pwsh
         run: |
@@ -150,8 +200,11 @@ jobs:
       contents: write # creates the GitHub release and uploads its assets
 
     steps:
+      # Only the binaries of this run: nothing another job uploaded can end up
+      # among the release assets.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
+          pattern: release-*
           path: artifacts/release
 
       - name: Flatten and collate checksums
@@ -160,22 +213,44 @@ jobs:
           find artifacts/release -type f ! -name 'checksums-*.txt' -exec cp {} artifacts/final/ \;
           cat artifacts/release/*/checksums-*.txt | sort > artifacts/final/checksums.txt
 
+      # Draft first, publish last: nobody (self-update included) ever sees a
+      # release with half of its assets, and the flow works with immutable
+      # releases. `gh release create` fails when the release already exists,
+      # so a re-run can never overwrite published assets.
       - name: Create GitHub release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        with:
-          tag_name: ${{ needs.setup.outputs.tag }}
-          name: dotver ${{ needs.setup.outputs.tag }}
-          files: artifacts/final/*
-          generate_release_notes: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.setup.outputs.tag }}
+          SHA: ${{ needs.setup.outputs.sha }}
+          PRERELEASE: ${{ needs.setup.outputs.prerelease }}
+        run: |
+          # The binaries were built from $SHA. If the tag points anywhere else
+          # by now, the release would label them with a commit they do not
+          # come from: stop instead.
+          tagged="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)"
+          if [ "$tagged" != "$SHA" ]; then
+            echo "::error::Tag $TAG no longer points at the commit this run built ($SHA)."
+            exit 1
+          fi
+          flags=(--repo "$GITHUB_REPOSITORY" --title "dotver $TAG" --generate-notes --verify-tag --draft)
+          if [ "$PRERELEASE" = "true" ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" artifacts/final/* "${flags[@]}"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
 
   npm-package:
     runs-on: ubuntu-latest
     needs: [setup, github-release]
+    permissions:
+      contents: read
+      id-token: write # npm provenance
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.setup.outputs.tag }}
+          ref: ${{ needs.setup.outputs.sha }}
+          persist-credentials: false
 
       # The package embeds the SHA-256 of each binary so postinstall can verify
       # what it downloads. Take the digests from this run's build artifacts,
@@ -192,7 +267,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 20
+          node-version: 22
           registry-url: https://registry.npmjs.org
 
       - name: Prepare package
@@ -225,15 +300,24 @@ jobs:
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
+            # A skipped publish must be visible: a package name that the docs
+            # mention but nobody published can be registered by anyone.
+            echo "::warning title=npm publish skipped::NPM_TOKEN is not configured, so this release was NOT published to npm. Do not document 'npm install' for a name that is not published and owned by this project."
           fi
 
       - name: Publish to npm
         if: ${{ steps.npm-token.outputs.present == 'true' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PRERELEASE: ${{ needs.setup.outputs.prerelease }}
         run: |
           cd artifacts/npm
-          npm publish --access public
+          # A prerelease must not become what `npm install dotver` resolves to.
+          if [ "$PRERELEASE" = "true" ]; then
+            npm publish --access public --provenance --tag next
+          else
+            npm publish --access public --provenance
+          fi
 
       - name: Upload npm artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -248,7 +332,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.setup.outputs.tag }}
+          ref: ${{ needs.setup.outputs.sha }}
+          persist-credentials: false
 
       - name: Setup .NET
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
@@ -270,9 +355,11 @@ jobs:
             -o artifacts/nuget
 
       - name: Verify package
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
         run: |
           ls -la artifacts/nuget
-          test -f "artifacts/nuget/dotver.${{ needs.setup.outputs.version }}.nupkg"
+          test -f "artifacts/nuget/dotver.$VERSION.nupkg"
 
       # Same probe pattern as npm: the key is only ever exposed to the step
       # that needs it, never to the whole job.
@@ -285,8 +372,11 @@ jobs:
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=NuGet publish skipped::NUGET_API_KEY is not configured, so this release was NOT published to NuGet. Do not document 'dotnet tool install' for a package id that is not published and owned by this project."
           fi
 
+      # No --skip-duplicate: if this version already exists on the feed, the
+      # job must fail instead of reporting success for a package it did not publish.
       - name: Publish to NuGet
         if: ${{ steps.nuget-key.outputs.present == 'true' }}
         env:
@@ -294,8 +384,7 @@ jobs:
         run: |
           dotnet nuget push "artifacts/nuget/*.nupkg" \
             --api-key "$NUGET_API_KEY" \
-            --source https://api.nuget.org/v3/index.json \
-            --skip-duplicate
+            --source https://api.nuget.org/v3/index.json
 
       - name: Upload NuGet artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -310,7 +399,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.setup.outputs.tag }}
+          ref: ${{ needs.setup.outputs.sha }}
+          persist-credentials: false
 
       # Hash the artifact this run built instead of re-downloading the
       # published asset: a swapped asset must not be laundered into the manifest.
@@ -340,31 +430,20 @@ jobs:
             -PackageIdentifier $packageIdentifier `
             -InstallerSha256 $env:INSTALLER_SHA256
 
-      # Same probe pattern as npm: the token is only ever exposed to the step
-      # that needs it, never to the whole job.
-      - name: Check WinGet token
-        id: winget-token
-        shell: bash
-        env:
-          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
-        run: |
-          if [ -n "$WINGET_TOKEN" ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Submit to WinGet
-        if: ${{ vars.WINGET_PACKAGE_IDENTIFIER != '' && steps.winget-token.outputs.present == 'true' }}
-        uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
-        with:
-          identifier: ${{ vars.WINGET_PACKAGE_IDENTIFIER }}
-          version: ${{ needs.setup.outputs.version }}
-          release-tag: ${{ needs.setup.outputs.tag }}
-          token: ${{ secrets.WINGET_TOKEN }}
-
+      # The manifest is NOT submitted from here. The action that used to do it
+      # was pinned, but what it ran was not: it used another action by branch
+      # (`@main`) and installed the latest release of a CLI at run time, in the
+      # job that held a personal access token. It also built its own manifest
+      # from the published asset, so the hash above never reached winget-pkgs.
+      # Submit this manifest by hand (`wingetcreate submit <dir>`), from a
+      # reviewed checkout.
       - name: Upload winget manifest artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: winget-manifests
           path: artifacts/winget
+
+      - name: Explain the manual step
+        shell: bash
+        run: |
+          echo "::notice title=WinGet manifest generated, not submitted::Download the winget-manifests artifact and submit it by hand (wingetcreate submit <dir>). Its InstallerSha256 comes from the binary built in this run."

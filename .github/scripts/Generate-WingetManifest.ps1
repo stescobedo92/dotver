@@ -5,9 +5,17 @@ param(
     [string]$Repository,
     [Parameter(Mandatory = $true)]
     [string]$PackageIdentifier,
-    [Parameter(Mandatory = $false)]
-    [string]$InstallerSha256 = ""
+    # SHA-256 of dotver-win-x64-portable.zip as built by the release run. Mandatory:
+    # a manifest without the hash of the build artifact must never be produced.
+    [Parameter(Mandatory = $true)]
+    [string]$InstallerSha256
 )
+
+$ErrorActionPreference = 'Stop'
+
+if ($InstallerSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+    throw "InstallerSha256 must be 64 hexadecimal characters."
+}
 
 $manifestRoot = Join-Path $PSScriptRoot "..\..\artifacts\winget\$Version"
 New-Item -ItemType Directory -Force -Path $manifestRoot | Out-Null
@@ -34,19 +42,21 @@ ManifestType: defaultLocale
 ManifestVersion: 1.9.0
 "@ | Set-Content (Join-Path $manifestRoot "$PackageIdentifier.locale.en-US.yaml")
 
-$sha256Line = if ($InstallerSha256) { "`n    InstallerSha256: $InstallerSha256" } else { "" }
-
+# The asset is a zip that contains the portable executable: the installer type
+# is `zip` and the executable is declared as a nested portable file. (A zip URL
+# with InstallerType `portable` does not validate.)
 @"
 PackageIdentifier: $PackageIdentifier
 PackageVersion: $Version
 Installers:
   - Architecture: x64
-    InstallerType: portable
-    InstallerUrl: $installerUrl$sha256Line
-    Commands:
-      - dotver
-InstallerSuccessCodes:
-  - 0
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: dotver.exe
+        PortableCommandAlias: dotver
+    InstallerUrl: $installerUrl
+    InstallerSha256: $($InstallerSha256.ToUpperInvariant())
 ManifestType: installer
 ManifestVersion: 1.9.0
 "@ | Set-Content (Join-Path $manifestRoot "$PackageIdentifier.installer.yaml")
