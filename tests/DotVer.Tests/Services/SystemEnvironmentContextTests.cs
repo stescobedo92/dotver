@@ -151,6 +151,99 @@ public sealed class SystemEnvironmentContextTests
     }
 
     [Fact]
+    public void IsWritableByOthers_OnMacOS_ReadsAccessControlEntries()
+    {
+        const string chmod = "/bin/chmod";
+        if (!OperatingSystem.IsMacOS())
+        {
+            return; // macOS ACL entries (chmod +a)
+        }
+
+        var context = new SystemEnvironmentContext();
+        var ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        var privateBase = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotver-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(privateBase);
+        try
+        {
+            File.SetUnixFileMode(privateBase, ownerOnly);
+            string Private(string name)
+            {
+                var path = Directory.CreateDirectory(Path.Combine(privateBase, name)).FullName;
+                File.SetUnixFileMode(path, ownerOnly);
+                return path;
+            }
+
+            Assert.False(context.IsWritableByOthers(Private("plain")));
+
+            // What every home folder carries: an entry that only takes a right away.
+            var denied = Private("denied");
+            Assert.Equal(0, Run(chmod, "+a", "everyone deny delete", denied));
+            Assert.False(context.IsWritableByOthers(denied));
+
+            // Everyone may look, nobody else may change anything.
+            var readable = Private("readable");
+            Assert.Equal(0, Run(chmod, "+a", "everyone allow list,search,readattr", readable));
+            Assert.False(context.IsWritableByOthers(readable));
+
+            // Everyone may add entries, although the mode says rwx------.
+            var writable = Private("writable");
+            Assert.Equal(0, Run(chmod, "+a", "everyone allow add_file,add_subdirectory", writable));
+            Assert.True(context.IsWritableByOthers(writable));
+            Assert.True(context.IsWritableByOthers(Path.Combine(writable, "not-created-yet")));
+        }
+        finally
+        {
+            Run(chmod, "-R", "-N", privateBase); // "deny delete" would also stop the cleanup
+            Directory.Delete(privateBase, recursive: true);
+        }
+
+        static int Run(string file, params string[] arguments)
+        {
+            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file, arguments) { RedirectStandardError = true })!;
+            process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            return process.ExitCode;
+        }
+    }
+
+    [Fact]
+    public void IsWritableByOthers_OnWindows_WalksPathsThatNameAVolumeByGuid()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return; // volume GUID paths
+        }
+
+        // This is the form a mounted volume resolves to. The same directories
+        // must give the same answers when they are reached that way.
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var drive = Path.GetPathRoot(profile)!;
+        using var mountvol = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            Path.Combine(Environment.SystemDirectory, "mountvol.exe"), [drive, "/L"]) { RedirectStandardOutput = true })!;
+        var volume = mountvol.StandardOutput.ReadToEnd().Trim();
+        mountvol.WaitForExit();
+        Assert.StartsWith(@"\\?\Volume{", volume);
+
+        var context = new SystemEnvironmentContext();
+        var root = Directory.CreateDirectory(Path.Combine(profile, ".dotver-test-" + Guid.NewGuid().ToString("N")));
+        try
+        {
+            var byGuid = Path.Combine(volume, root.FullName[drive.Length..]);
+            Assert.False(context.IsWritableByOthers(Path.Combine(byGuid, "home")));
+
+            var open = root.CreateSubdirectory("open");
+            GrantLocalUsers(open, System.Security.AccessControl.FileSystemRights.Modify,
+                System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit);
+            Assert.True(context.IsWritableByOthers(Path.Combine(byGuid, "open", "home")));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public void IsWritableByOthers_OnWindows_ReadsTheAccessControlList()
     {
         if (!OperatingSystem.IsWindows())

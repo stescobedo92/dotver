@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
@@ -15,7 +16,8 @@ namespace DotVer.Infrastructure;
 /// The path is walked the way the system walks it: component by component from
 /// the root, replacing every link with its target at the place the walk has
 /// really reached, so ".." steps up from the physical directory and not from
-/// the text of the path. Every directory entered on the way is examined, and on
+/// the text of the path. Every directory entered on the way is examined (owner,
+/// mode and ACLs on Unix; owner and access control list on Windows), and on
 /// Windows so is every link, which is an object with permissions of its own.
 /// Anything that cannot be inspected counts as shared.
 /// </summary>
@@ -100,7 +102,7 @@ internal static partial class SharedLocationProbe
 
             var candidate = Path.Combine(physical, name);
             var target = new DirectoryInfo(candidate).LinkTarget;
-            if (target is null || IsMountedVolume(target))
+            if (target is null)
             {
                 physical = candidate;
                 if (Exists(candidate))
@@ -168,17 +170,20 @@ internal static partial class SharedLocationProbe
         }
     }
 
-    // A folder another volume is mounted on reports "Volume{guid}\" as its
-    // target. It is the root directory of that volume, not a way elsewhere.
-    private static bool IsMountedVolume(string target) =>
-        OperatingSystem.IsWindows() && target.StartsWith("Volume{", StringComparison.OrdinalIgnoreCase);
-
     // Root is null for a relative target, which continues from where the walk is.
-    private static (string? Root, string Remainder) SplitLinkTarget(string target, string from)
+    internal static (string? Root, string Remainder) SplitLinkTarget(string target, string from)
     {
         if (!OperatingSystem.IsWindows())
         {
             return target.StartsWith('/') ? ("/", target) : (null, target);
+        }
+
+        if (target.StartsWith("Volume{", StringComparison.OrdinalIgnoreCase))
+        {
+            // What a folder with another volume mounted on it reports. It leads
+            // to the root directory of that volume, and that is the directory
+            // whose permissions count: the folder itself only holds the mount.
+            target = @"\\?\" + target;
         }
 
         if (Path.IsPathFullyQualified(target))
@@ -219,7 +224,15 @@ internal static partial class SharedLocationProbe
                 return true;
             }
 
-            if (OperatingSystem.IsLinux() && LinuxAclsGrantOthersWrite(directory, owner!.Value.Gid, user, group))
+            // An ACL grants what the mode bits do not show.
+            if (OperatingSystem.IsLinux())
+            {
+                if (LinuxAclsGrantOthersWrite(directory, owner!.Value.Gid, user, group))
+                {
+                    return true;
+                }
+            }
+            else if (OperatingSystem.IsMacOS() && MacAclGrantsOthersWrite(directory))
             {
                 return true;
             }
@@ -228,24 +241,47 @@ internal static partial class SharedLocationProbe
         return false;
     }
 
-    // An ACL grants what the mode bits do not show: with one in place the group
-    // bits are only its mask. The access ACL is about the directory itself; the
-    // default ACL is what everything created in it starts with.
-    //
-    // macOS keeps its ACLs in another form, which is not read here: there the
-    // decision rests on owner and mode alone.
     private static bool LinuxAclsGrantOthersWrite(string directory, uint owningGroup, uint user, uint group)
     {
-        const int noSuchAttribute = 61;   // ENODATA: there is no such ACL
-        const int notSupported = 95;      // ENOTSUP: this file system has none
-
-        foreach (var attribute in (string[])["system.posix_acl_access", "system.posix_acl_default"])
-        {
-            var value = new byte[4 + (8 * 1024)];
-            var length = LinuxGetExtendedAttribute(directory, attribute, value, (nuint)value.Length);
-            if (length < 0)
+        var buffer = new byte[64 * 1024];
+        return LinuxAclAttributesGrantOthersWrite(
+            attribute =>
             {
-                if (Marshal.GetLastPInvokeError() is noSuchAttribute or notSupported)
+                var length = LinuxGetExtendedAttribute(directory, attribute, buffer, (nuint)buffer.Length);
+                return length < 0 ? (null, Marshal.GetLastPInvokeError()) : (buffer[..(int)length], 0);
+            },
+            owningGroup,
+            user,
+            group);
+    }
+
+    /// <summary>
+    /// Goes through every kind of ACL a Linux file system may keep for a
+    /// directory, by the attribute that holds it. <paramref name="read"/>
+    /// returns the attribute's value, or null and the errno of the failure.
+    /// </summary>
+    internal static bool LinuxAclAttributesGrantOthersWrite(
+        Func<string, (byte[]? Value, int Error)> read, uint owningGroup, uint user, uint group)
+    {
+        const int noSuchAttribute = 61;   // ENODATA: there is no such ACL
+        const int notSupported = 95;      // ENOTSUP: this file system does not keep that kind
+
+        // The POSIX access ACL is about the directory itself (with one in place
+        // the group bits are only its mask); the default ACL is what everything
+        // created in it starts with. "Not supported" for one kind says nothing
+        // about the others: NFSv4 has no POSIX ACLs and always has its own.
+        string[] attributes =
+        [
+            "system.posix_acl_access", "system.posix_acl_default", "system.nfs4_acl",
+            "system.cifs_acl", "system.smb3_acl", "system.richacl"
+        ];
+
+        foreach (var attribute in attributes)
+        {
+            var (value, error) = read(attribute);
+            if (value is null)
+            {
+                if (error is noSuchAttribute or notSupported)
                 {
                     continue;
                 }
@@ -253,13 +289,144 @@ internal static partial class SharedLocationProbe
                 return true; // unreadable, or larger than any sane ACL: cannot tell
             }
 
-            if (PosixAclGrantsOthersWrite(value.AsSpan(0, (int)length), owningGroup, user, group))
+            var shared = attribute switch
+            {
+                "system.posix_acl_access" or "system.posix_acl_default" => PosixAclGrantsOthersWrite(value, owningGroup, user, group),
+                "system.nfs4_acl" => Nfs4AclGrantsOthersWrite(value, owningGroup, user, group),
+
+                // A Windows security descriptor (CIFS/SMB) or a rich ACL decides
+                // access here, in a form this code does not interpret.
+                _ => true
+            };
+            if (shared)
             {
                 return true;
             }
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Reads an NFSv4 ACL in its stored form: big-endian, a count, then
+    /// { type, flags, access mask, who } per entry, with the who string padded
+    /// to four bytes. An NFS server reports one for every file, mirroring the
+    /// mode when nobody set anything else.
+    /// </summary>
+    internal static bool Nfs4AclGrantsOthersWrite(ReadOnlySpan<byte> acl, uint owningGroup, uint user, uint group)
+    {
+        const int fixedPart = 16;
+        const uint allow = 0, lastKnownType = 3, whoIsAGroup = 0x40;
+
+        // add file, add subdirectory, delete child, delete, write ACL, write owner
+        const uint dangerous = 0x2 | 0x4 | 0x40 | 0x10000 | 0x40000 | 0x80000;
+
+        if (acl.Length < 4)
+        {
+            return true; // not a form this code knows
+        }
+
+        var count = BinaryPrimitives.ReadUInt32BigEndian(acl);
+        var rest = acl[4..];
+        for (uint index = 0; index < count; index++)
+        {
+            if (rest.Length < fixedPart)
+            {
+                return true;
+            }
+
+            var type = BinaryPrimitives.ReadUInt32BigEndian(rest);
+            var flags = BinaryPrimitives.ReadUInt32BigEndian(rest[4..]);
+            var mask = BinaryPrimitives.ReadUInt32BigEndian(rest[8..]);
+            var whoLength = BinaryPrimitives.ReadUInt32BigEndian(rest[12..]);
+            var available = (uint)(rest.Length - fixedPart);
+            if (type > lastKnownType || whoLength > available || ((whoLength + 3) & ~3u) > available)
+            {
+                return true;
+            }
+
+            var who = rest.Slice(fixedPart, (int)whoLength);
+            rest = rest[(fixedPart + (int)((whoLength + 3) & ~3u))..];
+
+            if (type != allow || (mask & dangerous) == 0)
+            {
+                continue; // entries that deny or audit take nothing away from the answer
+            }
+
+            bool trusted;
+            if (who.SequenceEqual("OWNER@"u8))
+            {
+                trusted = true; // judged by who the owner is
+            }
+            else if (who.SequenceEqual("GROUP@"u8))
+            {
+                trusted = owningGroup == group && owningGroup == user;
+            }
+            else if (who.SequenceEqual("EVERYONE@"u8))
+            {
+                trusted = false;
+            }
+            else
+            {
+                // A server that maps no names sends numbers. A name ("alice@example.org")
+                // cannot be matched to an account from here, so it is someone else.
+                trusted = uint.TryParse(who, NumberStyles.None, CultureInfo.InvariantCulture, out var id) &&
+                          ((flags & whoIsAGroup) != 0 ? id == group && id == user : id == 0 || id == user);
+            }
+
+            if (!trusted)
+            {
+                return true;
+            }
+        }
+
+        return !rest.IsEmpty; // bytes left over: not the form this code knows
+    }
+
+    // macOS keeps NFSv4-style entries ("chmod +a"). Any entry that ALLOWS
+    // someone to add, delete or re-permission counts, whoever it names: telling
+    // the user's own entry apart takes a directory service lookup, and a home
+    // has no reason to carry one. Entries that deny (every home folder has
+    // "everyone deny delete") and entries that only allow reading do not count.
+    private static bool MacAclGrantsOthersWrite(string directory)
+    {
+        const int extendedAcl = 0x100, firstEntry = 0, nextEntry = -1, allow = 1, maximumEntries = 128;
+        const int noSuchEntry = 2; // ENOENT for a directory that exists: it has no ACL
+
+        // write data / add file, delete, append / add subdirectory, delete
+        // child, write security, change owner
+        const ulong dangerous = (1UL << 2) | (1UL << 4) | (1UL << 5) | (1UL << 6) | (1UL << 12) | (1UL << 13);
+
+        var acl = MacAclGetFile(directory, extendedAcl);
+        if (acl == 0)
+        {
+            return Marshal.GetLastPInvokeError() != noSuchEntry;
+        }
+
+        try
+        {
+            var which = firstEntry;
+            for (var read = 0; MacAclGetEntry(acl, which, out var entry) == 0; read++, which = nextEntry)
+            {
+                if (read == maximumEntries ||
+                    MacAclGetTagType(entry, out var tag) != 0 ||
+                    MacAclGetPermissionMask(entry, out var permissions) != 0)
+                {
+                    return true; // cannot tell
+                }
+
+                if (tag == allow && (permissions & dangerous) != 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        finally
+        {
+            _ = MacAclFree(acl);
+        }
     }
 
     /// <summary>
@@ -419,6 +586,21 @@ internal static partial class SharedLocationProbe
 
     [LibraryImport("libc", EntryPoint = "getxattr", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
     private static partial nint LinuxGetExtendedAttribute(string pathname, string name, byte[] value, nuint size);
+
+    [LibraryImport("libc", EntryPoint = "acl_get_file", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
+    private static partial nint MacAclGetFile(string pathname, int type);
+
+    [LibraryImport("libc", EntryPoint = "acl_get_entry")]
+    private static partial int MacAclGetEntry(nint acl, int entryId, out nint entry);
+
+    [LibraryImport("libc", EntryPoint = "acl_get_tag_type")]
+    private static partial int MacAclGetTagType(nint entry, out int tag);
+
+    [LibraryImport("libc", EntryPoint = "acl_get_permset_mask_np")]
+    private static partial int MacAclGetPermissionMask(nint entry, out ulong mask);
+
+    [LibraryImport("libc", EntryPoint = "acl_free")]
+    private static partial int MacAclFree(nint acl);
 
     [LibraryImport("libc", EntryPoint = "stat", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
     private static partial int MacStat(string pathname, byte[] buffer);
