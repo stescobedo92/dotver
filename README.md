@@ -7,17 +7,17 @@
 - Interactive TUI/CLI with `Spectre.Console`.
 - Cross-platform: Windows, Linux, and macOS.
 - Detection of installed SDKs via official root, `DOTNET_ROOT`, `PATH`, and manually registered roots.
-- Isolated installations in `~/.dotver/installs/<version>` using the official `dotnet-install` script, several at once (`install 8.0 9.0 lts`), from a local archive on air-gapped machines (`install --from`), or through a corporate mirror (`mirror set`). Verified SDK archives for any OS/architecture can be prepared with `dotver download` (RIDs resolved the way the `dotnet` host does it). Cross-architecture installs live in `installs/<version>--<arch>` and are never auto-selected; runtime-only installs live in `~/.dotver/runtimes/`.
+- Isolated installations in `~/.dotver/installs/<version>` from the official SDK archives, verified against the SHA-512 in the release metadata before anything is extracted (on Windows through the Authenticode-signed `dotnet-install.ps1`), several at once (`install 8.0 9.0 lts`), from a local archive on air-gapped machines (`install --from`), or through a corporate mirror (`mirror set`). Verified SDK archives for any OS/architecture can be prepared with `dotver download` (RIDs resolved the way the `dotnet` host does it). Cross-architecture installs live in `installs/<version>--<arch>` and are never auto-selected; runtime-only installs live in `~/.dotver/runtimes/`.
 - Per-project SDK pins in `global.json` (`dotver local`), one-command onboarding on any machine (`dotver ensure`), and monorepo-wide onboarding (`dotver scan --ensure`).
 - A readable explanation of which SDK is active and why (`dotver explain`).
 - Shims to intercept `dotnet --info`, `dotnet --list-sdks`, and `dotnet --version`, plus one-off runs with a specific SDK (`dotver exec`), matrix runs across SDKs (`dotver each`), and pinned interactive shells (`dotver shell`) that never change your global selection.
 - Global tools kept in sync across SDKs (`dotver tools`) and a `post-install` hook.
 - Maintenance built in: update/EOL reporting (`outdated`/`upgrade`), security audits against the official release metadata (`audit`), health checks with repairs (`doctor --fix`), and disk cleanup (`prune`).
 - IDE and CI integration: `env --vscode`, `env --github`, and shell exports for `eval`.
-- Self-contained lifecycle: `self-update` from verified GitHub releases and `self-uninstall`.
+- Self-contained lifecycle: `self-update` from GitHub releases (checked against the release's `checksums.txt`; every binary also carries a build provenance attestation you can verify) and `self-uninstall`, which only removes what dotver created.
 - Scriptable output (`--json`, stable exit codes) and shell completions for PowerShell, bash, zsh, and fish.
 - Unit tests and pipelines for build/release.
-- Packaging prepared for npm and manifest generation for WinGet.
+- Packaging prepared for npm, NuGet and WinGet (not published to those registries yet, see [Installing dotver](#installing-dotver)).
 
 ## Main commands
 
@@ -373,6 +373,9 @@ the official Microsoft index, even when a mirror is configured.
 $ dotver exec 8.0 -- dotnet test
 $ dotver exec lts -- dotnet build -c Release
 
+# A .cmd/.bat target is refused on Windows when an argument (or its path)
+# contains & | < > ^ % or ": cmd.exe would run that as a command.
+
 # Which dotnet host would run? (plain path, script-friendly)
 $ dotver which
 ~/.dotver/installs/10.0.201/dotnet
@@ -512,7 +515,13 @@ A GitHub Actions job that fails when a pin is missing and then builds with
 exactly the pinned SDKs:
 
 ```yaml
-- run: npm install -g dotver
+- name: Install dotver from its GitHub release
+  env:
+    GH_TOKEN: ${{ github.token }}
+  run: |
+    gh release download --repo stescobedo92/dotver --pattern dotver-linux-x64 --dir "$RUNNER_TEMP"
+    gh attestation verify "$RUNNER_TEMP/dotver-linux-x64" --repo stescobedo92/dotver
+    sudo install -m 755 "$RUNNER_TEMP/dotver-linux-x64" /usr/local/bin/dotver
 - run: dotver scan --ensure --dry-run      # fail fast and show what is missing
 - run: dotver scan --ensure                # install every distinct pinned version once
 - run: dotver audit                        # fail on SDKs missing security fixes
@@ -536,11 +545,25 @@ $ dotver install 8.0.412 --from .\dotnet-sdk-8.0.412-win-x64.zip --sha256 <hex>
 digest must match before anything is extracted, and the usual `--no-use`,
 `--no-default` and `--no-tools` flags apply.
 
-Behind a corporate mirror, point dotver at it. Only plain `https` URLs are
-accepted (no credentials, query or fragment) and only those hosts join the
-download allow-list; on Windows the mirrored `dotnet-install.ps1` must still
-carry a valid Microsoft Authenticode signature. `dotver audit` always uses
-the official release index.
+Behind a corporate mirror, point dotver at it. Only plain `https` URLs on the
+default port are accepted (no credentials, query or fragment) and only those
+hosts join the download allow-list. `dotver audit` always uses the official
+release index.
+
+A mirror serves bytes; it does not vouch for them:
+
+- **Archive hashes still come from Microsoft.** With a mirrored releases
+  index, dotver takes the download URLs from the mirror and every SHA-512
+  from Microsoft's own release metadata. A file Microsoft does not publish
+  has no hash and is refused. If the network cannot reach
+  `builds.dotnet.microsoft.com` at all, opt in with
+  `dotver mirror set --trust-metadata`: the mirror's hashes are then used as
+  they are, which only proves the transfer was intact. `--verify-metadata`
+  goes back.
+- **The install script is only used on Windows**, where the mirrored
+  `dotnet-install.ps1` must carry a valid Microsoft Authenticode signature.
+  On Linux and macOS no script is downloaded or run: dotver installs the
+  verified archive itself.
 
 ```bash
 $ dotver mirror show
@@ -551,6 +574,7 @@ $ dotver mirror show
 │ Install script (bash)       │ https://dot.net/v1/dotnet-install.sh                                          │
 │ Releases index              │ https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json │
 │ Extra allowed hosts         │ (none)                                                                        │
+│ Archive hashes              │ Microsoft's release metadata                                                  │
 └─────────────────────────────┴───────────────────────────────────────────────────────────────────────────────┘
 Official Microsoft sources (no mirror configured).
 
@@ -564,8 +588,10 @@ Mirror saved.
 │ Install script (bash)       │ https://mirror.corp.example/dotnet/scripts/dotnet-install.sh  │
 │ Releases index              │ https://mirror.corp.example/dotnet/releases-index.json        │
 │ Extra allowed hosts         │ mirror.corp.example                                           │
+│ Archive hashes              │ Microsoft's release metadata                                  │
 └─────────────────────────────┴───────────────────────────────────────────────────────────────┘
-Mirror active. The install script is still signature-checked on Windows; audit always uses the official index.
+Mirror active. The install script is only used on Windows, where it must carry Microsoft's Authenticode signature; Linux and macOS install verified archives and never run a remote script. audit always uses the official index.
+Archive hashes are taken from Microsoft's release metadata; the mirror only serves the bytes. A network that cannot reach Microsoft needs 'dotver mirror set --trust-metadata'.
 
 $ dotver mirror set --install-script http://mirror.corp.example/dotnet
 Error: The install script base URL must be an absolute https URL without credentials, query or fragment; got 'http://mirror.corp.example/dotnet'.
@@ -587,7 +613,10 @@ proxy) are honored for every download.
 
 `dotver download` fetches the official SDK archives for one or more
 versions/channels and one or more runtime identifiers, verifies each one
-against the SHA-512 published in Microsoft's release metadata, and writes a
+against the SHA-512 published in Microsoft's release metadata (also when the
+archives come from a mirror, unless you chose `mirror set --trust-metadata`,
+in which case the output says so and `--json` reports `"hashSource": "mirror"`),
+and writes a
 `<archive>.sha512` sidecar next to it (in `sha512sum -c` layout). The result
 pairs with `dotver install --from`, so one connected machine can prepare the
 archives for an air-gapped fleet of Windows, Linux (glibc or musl) and macOS
@@ -757,9 +786,15 @@ $ dotver self-update --check --json      # currentVersion, latestVersion, tag, u
 `self-update` downloads the asset for this platform from the GitHub release,
 verifies it against the release's `checksums.txt` and atomically replaces the
 running binary (on Windows the previous image is parked as `dotver.exe.old`
-and removed on the next update). It only applies to the standalone binary;
-npm and WinGet installs are updated through their package manager, and
-`--check` says so in `reason` when it cannot self-update.
+and removed on the next update). It only applies to the standalone binary:
+a dotver that npm, `dotnet tool` or WinGet installed is never replaced, and
+`--check` names the command of the manager that owns it in `reason`.
+
+`checksums.txt` is published in the same release as the binaries, so it
+catches a corrupted download, not a replaced asset. The independent check is
+the build provenance attestation each binary carries (from the first release
+after 0.5.1): `gh attestation verify <file> --repo stescobedo92/dotver`
+confirms the file was built by this repository's release workflow.
 `DOTVER_UPDATE_REPOSITORY=owner/repo` points a fork at its own releases, but
 an environment variable alone never decides where the binary comes from:
 with a non-default repository, `self-update` refuses until you also pass
@@ -796,42 +831,58 @@ $ dotver self-uninstall --yes --keep-sdks   # same, but keeps installs/ and runt
 
 The uninstall removes the dotver blocks from your shell profiles (through
 symlinks, keeping everything else), the shims entry from the Windows user
-`PATH` and the `DOTVER_HOME` user variable, and then `~/.dotver`. It only
-touches blocks and variables that point at the current `DOTVER_HOME`, so a
-custom home never uninstalls another installation. The binary itself cannot
-delete its running image, so the last line tells you how to remove it for
-the way it was installed (standalone, npm or WinGet).
+`PATH` and the `DOTVER_HOME` user variable, and then what dotver created
+under `~/.dotver`. It only touches blocks and variables that point at the
+current `DOTVER_HOME`, so a custom home never uninstalls another
+installation. The binary itself cannot delete its running image, so the last
+line tells you how to remove it for the way it was installed (standalone,
+npm or WinGet).
 
-### Install via npm (no .NET required)
+`DOTVER_HOME` is only an environment variable, so its value never decides
+alone what gets erased: a custom home is only uninstalled when it carries
+the `.dotver-home` marker dotver writes on first use, a filesystem root or
+your home directory is always refused, and anything in the directory that
+dotver did not create is kept and listed.
 
-```bash
-npm install -g dotver
-# or
-npx dotver list
-```
+## Installing dotver
 
-The package embeds the SHA-256 of every release binary; `postinstall` verifies
-the download against it and refuses to install anything that does not match.
-
-### Install via NuGet (dotnet tool)
-
-Every release is also packed as a framework-dependent global tool for
-machines that already have a .NET SDK:
+Download the binary for your platform from the
+[GitHub releases](https://github.com/stescobedo92/dotver/releases), verify
+it, and put it on your `PATH`:
 
 ```bash
-dotnet tool install -g dotver
-dotnet tool update -g dotver
+# Linux x64 (macOS: dotver-osx-arm64 or dotver-osx-x64)
+gh release download --repo stescobedo92/dotver --pattern dotver-linux-x64
+gh attestation verify dotver-linux-x64 --repo stescobedo92/dotver   # built by this repo's release workflow
+install -m 755 dotver-linux-x64 ~/.local/bin/dotver
 ```
 
-The tool shares the shim, PATH and `~/.dotver` behaviour of the
-self-contained binaries; `self-update` keeps working for those binaries and
-`dotnet tool update` is the way to update the tool.
-
-### Install via WinGet (Windows)
-
-```bash
-winget install DotVer.DotVer
+```powershell
+# Windows x64
+gh release download --repo stescobedo92/dotver --pattern dotver-win-x64.exe
+gh attestation verify dotver-win-x64.exe --repo stescobedo92/dotver
+$target = New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\dotver"
+Move-Item dotver-win-x64.exe "$target\dotver.exe" -Force   # then add that folder to your PATH
 ```
+
+Attestations exist from the first release after 0.5.1. For 0.5.1 and older,
+compare the file's SHA-256 with the release's `checksums.txt`.
+
+> **npm, NuGet and WinGet are not published yet.** The repository contains
+> the packaging for all three, but no release has been pushed to those
+> registries. Do not run `npm install -g dotver`, `dotnet tool install -g
+> dotver` or `winget install DotVer.DotVer` until this notice is gone: a
+> package with that name would not come from this project.
+
+Once they are published:
+
+- the npm package embeds the SHA-256 of every release binary, `postinstall`
+  refuses anything that does not match, and it puts only `dotver` on `PATH`
+  (the `dotnet` shim is installed by dotver itself, under `~/.dotver`);
+- the NuGet package is a framework-dependent global tool for machines that
+  already have a .NET SDK, updated with `dotnet tool update -g dotver`;
+- the WinGet manifest is generated by the release workflow with the hash of
+  the binary it built, and submitted by hand.
 
 ## Operational model
 
@@ -853,7 +904,9 @@ vulnerable system installs stay visible.
 
 `dotver` automatically configures on first use:
 
-- shims in `~/.dotver/shims`
+- shims in `~/.dotver/shims` (on Windows the standalone binary installs a
+  native `dotnet.exe` shim, a copy of itself, so arguments reach the real
+  `dotnet` as arguments and are never re-parsed by `cmd.exe`)
 - persistent user `PATH`
 - PowerShell profiles on Windows and supported profiles on Linux/macOS
 - `current` and `default` when installing an SDK (opt out per install with
@@ -876,6 +929,14 @@ The bootstrap is conservative about your files:
   are remembered in `~/.dotver/bootstrap.json`.
 - On Windows, the user `PATH` keeps its `REG_EXPAND_SZ` kind and unexpanded
   `%VARIABLES%`; nothing is rewritten when the shims directory is already there.
+- A `DOTVER_HOME` that only one command uses changes nothing persistent. If
+  this user is already set up for another home (a profile block, the
+  persisted variable on Windows, or an existing `~/.dotver`), profiles, `PATH`
+  and variables are left as they are and a note says so. To switch homes on
+  purpose, run `dotver doctor --fix` with the new `DOTVER_HOME`.
+- A home in a location other users can write to (for example under `/tmp`,
+  or on Windows a directory whose permissions let other accounts change it)
+  is never put on `PATH` or sourced from a profile, not even on request.
 
 `dotver register-root <path>` stores the absolute path of an existing directory;
 relative entries (in the config, in `PATH` or in `DOTNET_ROOT`) are ignored by

@@ -124,8 +124,9 @@ The parent terminal session cannot be modified directly from a child process on 
 ## Design Decisions
 
 - Persistent state lives in `~/.dotver/config.json`.
-- Managed installations use the official `dotnet-install` script to preserve cross-platform compatibility and avoid elevated privileges.
-- Shims are simple files (`.cmd`, `.ps1`, `bash/fish`) so that behavior is visible and debuggable.
+- Managed installations never need elevated privileges. On Linux and macOS dotver downloads the release archive, checks its SHA-512 and extracts it itself (`InstallService.InstallFromReleaseArchiveAsync`); no remote script runs. On Windows it uses the official `dotnet-install.ps1`, after checking its Authenticode signature.
+- Release metadata goes through `ReleaseCatalog`: download URLs may come from a mirror, hashes come from Microsoft's own metadata unless the mirror was configured with `--trust-metadata`.
+- Shims are simple files (`.ps1`, `bash/fish`) so that behavior is visible and debuggable. The one exception is Windows, where the standalone binary installs a copy of itself as `shims\dotnet.exe` and recognizes that name at startup (`ShimIdentity`): a `.cmd` shim hands its arguments to `cmd.exe`, which re-parses them. The `.cmd` shim is only written when dotver is not a single-file executable (the framework-dependent tool).
 
 ## Security Decisions
 
@@ -150,6 +151,18 @@ The parent terminal session cannot be modified directly from a child process on 
   `ExecutableLocator`, which skips the current directory and the shims
   directory, so a cloned repository cannot plant a fake tool. When no host
   can be found the shim fails loudly instead of spawning a bare `dotnet`.
+- No shell does not mean no `cmd.exe`: Windows runs a `.cmd`/`.bat` target
+  through it, and it re-parses the command line. `exec`, `each` and hooks
+  refuse such a target when its path or an argument contains `& | < > ^ % "`
+  or a control character (`BatchFileArguments`), and the interceptor passes a
+  depth counter (`DOTVER_INTERCEPT_DEPTH`) so a host that leads back to the
+  shim ends instead of spawning forever.
+- Text that comes from files, the network or the environment is never
+  evaluated or interpreted: errors are rendered as plain text with control
+  characters removed (`ErrorRenderer`, not Spectre markup), values written
+  into shell profiles and env snippets are quoted as literals for each shell
+  (`ShellQuoting`), and alias names are restricted to a charset that cannot
+  be read as a version, an option or a path.
 - Downloaded archives are untrusted until their SHA-512 matches the official
   metadata: they stream into a `.part` file with a size cap, file names come
   from the validated download URL (plain name, known extension) or are
@@ -160,13 +173,36 @@ The parent terminal session cannot be modified directly from a child process on 
   existing directory.
 - The official `dotnet-install` script and the releases index are fetched by
   a narrow HTTP client: https only, an allow-list of Microsoft hosts checked
-  on every redirect hop, a redirect cap and a size cap. On Windows the script
-  is executed only after `Get-AuthenticodeSignature` reports a valid signature
+  on every redirect hop, a redirect cap and a size cap. Only Windows runs the
+  script, and only after `Get-AuthenticodeSignature` reports a valid signature
   issued to Microsoft Corporation (TLS authenticates the CDN, Authenticode the
-  publisher). No hash is pinned because Microsoft rotates the script.
+  publisher). No hash is pinned because Microsoft rotates the script. Linux
+  and macOS have no equivalent signature, so there the script is not used at
+  all: the archive is verified and extracted by dotver.
+- A mirror serves bytes and does not vouch for them. With a mirrored releases
+  index the SHA-512 of every archive is still taken from Microsoft's metadata
+  (`ReleaseCatalog`), and a file Microsoft does not publish is refused.
+  `mirror set --trust-metadata` is the explicit opt-out for networks that
+  cannot reach Microsoft; mirror URLs must be https on the default port.
 - The npm package embeds the SHA-256 of each release binary (taken from the
-  build artifacts of the same workflow run) and `postinstall` verifies the
-  download before it becomes the machine's `dotnet`.
+  build artifacts of the same workflow run), `postinstall` verifies the
+  download and fails on a platform without a published binary, and the
+  package exposes `dotver` only: it does not put a `dotnet` launcher on
+  `PATH`.
+- `DOTVER_HOME` is an environment variable, so its value alone decides
+  nothing destructive or persistent. `self-uninstall` refuses a filesystem
+  root, the user's home directory and any non-default home without the
+  `.dotver-home` marker, and deletes only the entries dotver creates.
+  A home used by one command is not written into profiles, `PATH` or user
+  variables when the user is already set up for another one;
+  `doctor --fix` is how a home is adopted on purpose.
+- A home that other users can write to is never wired into `PATH` or a shell
+  profile. `SharedLocationProbe` decides that by walking the path the way the
+  system does (links replaced where the walk really is, `..` applied to the
+  physical directory) and examining every directory on the way: owner, mode
+  and ACLs (POSIX and NFSv4 on Linux, ACL entries on macOS), owner and access
+  control list on Windows, where links are examined too. Anything it cannot
+  inspect or interpret counts as shared.
 - Bootstrap is opt-out (`DOTVER_NO_BOOTSTRAP=1`), never runs on the shim
   path, writes profiles atomically through symlinks, remembers configured
   profiles so a deleted block is not re-added, and keeps the Windows user
@@ -174,7 +210,12 @@ The parent terminal session cannot be modified directly from a child process on 
 - Release workflows run with `contents: read` by default, grant `write` only
   to the jobs that publish, pin every action to a commit SHA, expose tokens
   only to the step that uses them, and derive WinGet/npm checksums from the
-  build artifacts rather than from re-downloaded assets.
+  build artifacts rather than from re-downloaded assets. Every job builds the
+  commit resolved once at the start of the run, tests gate the build, each
+  binary gets a build provenance attestation, and the GitHub release is
+  created as a draft and published only when all its assets are in place.
+  The WinGet manifest is generated but submitted by hand. `nuget.config`
+  fixes the package sources to nuget.org.
 - Shell completions consume `dotver __complete`, whose output is filtered to
   shell-inert charsets at the boundary; the bash script reads candidates
   line-by-line instead of `compgen -W` re-expansion.
