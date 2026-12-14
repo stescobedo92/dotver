@@ -38,8 +38,7 @@ public sealed class DoctorService : IDoctorService
     {
         var fixes = new List<string>();
 
-        var shimFile = Path.Combine(_paths.Shims, _environment.IsWindows ? "dotnet.cmd" : "dotnet");
-        var shimsWereMissing = !File.Exists(shimFile);
+        var shimsWereMissing = FindShim() is null;
         var bootstrap = await _bootstrapService.EnsureConfiguredAsync(cancellationToken).ConfigureAwait(false);
         if (shimsWereMissing || bootstrap.PersistentPathUpdated || bootstrap.ProcessPathUpdated || bootstrap.ProfilesUpdated.Count > 0)
         {
@@ -151,10 +150,9 @@ public sealed class DoctorService : IDoctorService
             }
         }
 
-        var shimFile = Path.Combine(_paths.Shims, _environment.IsWindows ? "dotnet.cmd" : "dotnet");
-        if (!File.Exists(shimFile))
+        if (FindShim() is null)
         {
-            issues.Add(new DoctorIssue("shims-missing", $"Shim file '{TerminalText.Sanitize(shimFile)}' is missing; run 'dotver doctor --fix'."));
+            issues.Add(new DoctorIssue("shims-missing", $"No dotnet shim in '{TerminalText.Sanitize(_paths.Shims)}'; run 'dotver doctor --fix'."));
         }
 
         var pin = _globalJsonService.TryFind(_environment.CurrentDirectory);
@@ -164,6 +162,14 @@ public sealed class DoctorService : IDoctorService
         }
 
         return issues;
+    }
+
+    // Windows has two shapes: the native dotnet.exe of the standalone binary,
+    // or the batch fallback of a framework-dependent run.
+    private string? FindShim()
+    {
+        var names = _environment.IsWindows ? new[] { "dotnet.exe", "dotnet.cmd" } : ["dotnet"];
+        return names.Select(name => Path.Combine(_paths.Shims, name)).FirstOrDefault(File.Exists);
     }
 
     private IEnumerable<string> EnumerateManagedDirectories()

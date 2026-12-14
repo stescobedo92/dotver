@@ -20,6 +20,78 @@ public sealed class ShimServiceTests
     }
 
     [Fact]
+    public async Task WindowsStandaloneBinary_InstallsANativeDotnetExeShim_NotABatchFile()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var environment = sandbox.CreateEnvironment();
+        environment.IsSingleFileExecutable = true;
+        File.WriteAllBytes(environment.ProcessPath, [1, 2, 3, 4]);
+        var paths = DotVerPaths.From(environment);
+        // A batch shim written by an older dotver must not stay reachable:
+        // cmd.exe re-parses every argument that goes through it.
+        Directory.CreateDirectory(paths.Shims);
+        File.WriteAllText(Path.Combine(paths.Shims, "dotnet.cmd"), "@echo off");
+        var service = new ShimService(paths, environment);
+
+        var result = await service.InstallAsync(CancellationToken.None);
+
+        var shim = Path.Combine(paths.Shims, "dotnet.exe");
+        Assert.Equal([1, 2, 3, 4], File.ReadAllBytes(shim));
+        Assert.Contains(shim, result.FilesWritten);
+        Assert.False(File.Exists(Path.Combine(paths.Shims, "dotnet.cmd")));
+    }
+
+    [Fact]
+    public async Task WindowsStandaloneBinary_RefreshesTheNativeShimWhenTheBinaryChanges()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var environment = sandbox.CreateEnvironment();
+        environment.IsSingleFileExecutable = true;
+        File.WriteAllBytes(environment.ProcessPath, [1, 2, 3, 4]);
+        var paths = DotVerPaths.From(environment);
+        var service = new ShimService(paths, environment);
+        await service.InstallAsync(CancellationToken.None);
+
+        // What `dotver self-update` does: a new binary at the same path.
+        File.WriteAllBytes(environment.ProcessPath, [9, 9]);
+        File.SetLastWriteTimeUtc(environment.ProcessPath, DateTime.UtcNow.AddMinutes(1));
+        await service.InstallAsync(CancellationToken.None);
+
+        Assert.Equal([9, 9], File.ReadAllBytes(Path.Combine(paths.Shims, "dotnet.exe")));
+        Assert.Empty(Directory.EnumerateFiles(paths.Shims, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task WindowsFrameworkDependentRun_KeepsTheBatchShim()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var environment = sandbox.CreateEnvironment();
+        // `dotnet dotver.dll` and the dotnet-tool launcher cannot be copied under
+        // another name, so there is nothing to build a native shim from.
+        environment.IsSingleFileExecutable = false;
+        var paths = DotVerPaths.From(environment);
+
+        await new ShimService(paths, environment).InstallAsync(CancellationToken.None);
+
+        Assert.True(File.Exists(Path.Combine(paths.Shims, "dotnet.cmd")));
+        Assert.False(File.Exists(Path.Combine(paths.Shims, "dotnet.exe")));
+    }
+
+    [Theory]
+    [InlineData(@"C:\Users\me\.dotver\shims\dotnet.exe", true, true)]
+    [InlineData(@"C:\Users\me\.dotver\shims\DOTNET.EXE", true, true)]
+    [InlineData("/home/me/.dotver/shims/dotnet", true, true)]
+    [InlineData(@"C:\tools\dotver.exe", true, false)]
+    [InlineData("/usr/local/bin/dotver", true, false)]
+    // The real host running `dotnet dotver.dll` is also called dotnet: never a shim.
+    [InlineData(@"C:\Program Files\dotnet\dotnet.exe", false, false)]
+    [InlineData("/usr/share/dotnet/dotnet", false, false)]
+    public void ShimIdentity_OnlyTheStandaloneBinaryNamedDotnetIsTheShim(string processPath, bool singleFile, bool expected)
+    {
+        Assert.Equal(expected, ShimIdentity.IsDotnetShim(processPath, singleFile));
+    }
+
+    [Fact]
     public async Task WindowsCmdEnvSnippet_QuotesTheWholeAssignment()
     {
         using var sandbox = new TestSandbox(TestPlatform.Windows);

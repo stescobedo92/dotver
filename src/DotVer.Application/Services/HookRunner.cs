@@ -52,6 +52,18 @@ public sealed partial class HookRunner : IHookRunner
             return new HookRunResult(hookEvent, null, Ran: false, 0, null);
         }
 
+        if (_environment.IsWindows && BatchFileArguments.IsBatchFile(script!) && !BatchFileArguments.IsInert(script!))
+        {
+            // `cmd /c <path>` with & ^ % in the path would run something else
+            // (or nothing): report it instead of guessing an escaping.
+            return new HookRunResult(
+                hookEvent,
+                script,
+                Ran: true,
+                126,
+                $"Hook '{TerminalText.Sanitize(script)}' was not run: its path contains characters cmd.exe interprets (& | < > ^ % \"). Use a .ps1 hook or move DOTVER_HOME.");
+        }
+
         try
         {
             var result = await _processRunner.RunAsync(spec, cancellationToken).ConfigureAwait(false);

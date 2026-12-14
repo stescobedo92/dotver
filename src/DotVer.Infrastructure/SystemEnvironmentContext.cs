@@ -44,6 +44,14 @@ public sealed partial class SystemEnvironmentContext : IEnvironmentContext
         }
     }
 
+    // A single-file bundle has no assembly files on disk, so the entry
+    // assembly reports an empty Location. That is the documented behaviour the
+    // IL3000 analyzer warns about; here the empty value is the signal itself.
+#pragma warning disable IL3000
+    public bool IsSingleFileExecutable =>
+        Assembly.GetEntryAssembly() is { } entry && string.IsNullOrEmpty(entry.Location);
+#pragma warning restore IL3000
+
     public bool IsWindows => OperatingSystem.IsWindows();
 
     public bool IsLinux => OperatingSystem.IsLinux();

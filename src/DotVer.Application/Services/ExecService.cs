@@ -45,6 +45,19 @@ public sealed class ExecService : IExecService
 
         var sdk = await ResolveSdkAsync(token, cancellationToken).ConfigureAwait(false);
         var fileName = ResolveFileName(command[0], sdk);
+        if (_environment.IsWindows && BatchFileArguments.IsBatchFile(fileName))
+        {
+            // The caller believes it is passing an argument vector; cmd.exe
+            // would turn the wrong character into a second command.
+            var offending = command.Skip(1).Prepend(fileName).FirstOrDefault(static value => !BatchFileArguments.IsInert(value));
+            if (offending is not null)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to run the batch file '{Sanitize(fileName)}' with '{Sanitize(offending)}': Windows starts .cmd/.bat files through cmd.exe, " +
+                    "which interprets & | < > ^ % and \" as syntax, not as data. Call the underlying executable, or a script that does not take this value as an argument.");
+            }
+        }
+
         var environment = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
         {
             ["DOTNET_ROOT"] = sdk.HostRoot,

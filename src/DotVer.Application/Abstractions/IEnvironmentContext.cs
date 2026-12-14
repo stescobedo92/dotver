@@ -12,6 +12,14 @@ public interface IEnvironmentContext
     bool IsMacOS { get; }
     string RuntimeArchitecture { get; }
 
+    /// <summary>
+    /// True when dotver runs as the self-contained single-file binary, i.e. the
+    /// executable at <see cref="ProcessPath"/> is the whole program and can be
+    /// copied under another name. False for `dotnet dotver.dll` and for the
+    /// framework-dependent launcher of a dotnet tool.
+    /// </summary>
+    bool IsSingleFileExecutable { get; }
+
     /// <summary>Informational version of the running dotver build (e.g. 0.4.0), without build metadata.</summary>
     string ProductVersion { get; }
     IReadOnlyList<string> GetPathEntries();

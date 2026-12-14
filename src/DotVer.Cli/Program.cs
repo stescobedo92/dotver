@@ -14,6 +14,15 @@ using var bootstrapProvider = services.BuildServiceProvider();
 var bootstrap = bootstrapProvider.GetRequiredService<IEnvironmentBootstrapService>();
 var registrar = new TypeRegistrar(services);
 
+// Native shim: the standalone binary copied to shims\dotnet.exe is this same
+// program under another name. Every argument then belongs to the real host,
+// exactly as if `dotver intercept -- <args>` had been typed.
+var hostEnvironment = bootstrapProvider.GetRequiredService<IEnvironmentContext>();
+if (ShimIdentity.IsDotnetShim(hostEnvironment.ProcessPath, hostEnvironment.IsSingleFileExecutable))
+{
+    args = ["intercept", "--", .. args];
+}
+
 // The shim path never bootstraps: every `dotnet` call would otherwise re-read
 // and possibly rewrite shell profiles and the user PATH. The shim only exists
 // because a bootstrapping command already ran.
@@ -26,18 +35,29 @@ if (args.Length > 0 && string.Equals(args[0], "intercept", StringComparison.Ordi
         interceptedArgs = interceptedArgs.Skip(1).ToArray();
     }
 
-    var result = await interceptor.ExecuteAsync(interceptedArgs, CancellationToken.None);
-    if (!string.IsNullOrWhiteSpace(result.StandardOutput))
+    try
     {
-        Console.Out.Write(result.StandardOutput);
-    }
+        var result = await interceptor.ExecuteAsync(interceptedArgs, CancellationToken.None);
+        if (!string.IsNullOrWhiteSpace(result.StandardOutput))
+        {
+            Console.Out.Write(result.StandardOutput);
+        }
 
-    if (!string.IsNullOrWhiteSpace(result.StandardError))
+        if (!string.IsNullOrWhiteSpace(result.StandardError))
+        {
+            Console.Error.Write(result.StandardError);
+        }
+
+        return result.ExitCode;
+    }
+    catch (Exception exception) when (exception is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException
+                                          or System.Text.Json.JsonException or System.ComponentModel.Win32Exception)
     {
-        Console.Error.Write(result.StandardError);
+        // One clean line instead of a stack trace on every `dotnet` call
+        // (e.g. DOTVER_VERSION naming an SDK that is not installed).
+        Console.Error.WriteLine("dotver: " + TerminalText.Sanitize(exception.Message));
+        return 1;
     }
-
-    return result.ExitCode;
 }
 
 var isExec = args.Length > 0 && string.Equals(args[0], "exec", StringComparison.OrdinalIgnoreCase);

@@ -28,6 +28,9 @@ internal sealed class TestEnvironmentContext : IEnvironmentContext
     public string RuntimeArchitecture => "x64";
     public string ProductVersion { get; set; } = "0.0.0-test";
 
+    /// <summary>True simulates the self-contained single-file binary (release asset, npm, WinGet).</summary>
+    public bool IsSingleFileExecutable { get; set; }
+
     public IReadOnlyList<string> GetPathEntries()
     {
         if (!_variables.TryGetValue("PATH", out var value) || string.IsNullOrWhiteSpace(value))

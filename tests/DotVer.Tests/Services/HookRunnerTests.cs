@@ -68,6 +68,30 @@ public sealed class HookRunnerTests
     }
 
     [Fact]
+    public async Task Run_WindowsCmdHook_UnderAPathCmdWouldMisparse_IsReportedNotRun()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var sdk = sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var environment = sandbox.CreateEnvironment();
+        var comSpec = Path.Combine(sandbox.CreateDirectory("System32"), "cmd.exe");
+        File.WriteAllText(comSpec, string.Empty);
+        environment.SetUserEnvironmentVariable("ComSpec", comSpec);
+        // `cmd /c C:\Users\R&D\...\post-install.cmd` would run `C:\Users\R` and then `D\...`.
+        environment.SetUserEnvironmentVariable("DOTVER_HOME", Path.Combine(sandbox.Root, "R&D", ".dotver"));
+        var paths = DotVerPaths.From(environment);
+        var hook = Path.Combine(Directory.CreateDirectory(Path.Combine(paths.Home, "hooks")).FullName, "post-install.cmd");
+        File.WriteAllText(hook, "@echo hi\r\n");
+        var runner = new FakeProcessRunner();
+        var hooks = new HookRunner(paths, environment, runner);
+
+        var result = await hooks.RunAsync("post-install", sdk, CancellationToken.None);
+
+        Assert.Empty(runner.Invocations);
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("cmd.exe", result.Output, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public async Task Run_FailingHook_IsReportedNotThrown()
     {
         using var sandbox = new TestSandbox(TestPlatform.Linux);

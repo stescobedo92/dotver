@@ -25,7 +25,23 @@ public sealed class ShimService : IShimService
 
         if (_environment.IsWindows)
         {
-            files.Add(WriteFile("dotnet.cmd", $"@echo off{Environment.NewLine}{launcher.WindowsInterceptCommand}%*{Environment.NewLine}"));
+            // A batch shim hands every argument to cmd.exe, which parses it again:
+            // `dotnet pack -p:Branch=main&calc` would run calc. The standalone
+            // binary can stand in for dotnet.exe itself (see ShimIdentity), so
+            // arguments stay an argument vector end to end.
+            if (TryInstallNativeShim() is { } nativeShim)
+            {
+                files.Add(nativeShim);
+                DeleteQuietly(Path.Combine(_paths.Shims, "dotnet.cmd"));
+            }
+            else
+            {
+                // `dotnet dotver.dll` and the dotnet-tool launcher cannot be copied
+                // under another name. The batch file is all that is left; it is
+                // not safe for arguments that carry untrusted text.
+                files.Add(WriteFile("dotnet.cmd", $"@echo off{Environment.NewLine}{launcher.WindowsInterceptCommand}%*{Environment.NewLine}"));
+            }
+
             files.Add(WriteFile("dotver.ps1", $"{launcher.PowerShellInvoke} @args{Environment.NewLine}"));
 
             var psEnv = $"$env:PATH = \"{EscapePowerShellDoubleQuoted(_paths.Shims)};$env:PATH\"{Environment.NewLine}" +
@@ -54,6 +70,82 @@ public sealed class ShimService : IShimService
             ShellKind.Fish => $"source \"{Path.Combine(_paths.Env, "dotver.fish")}\"",
             _ => $"source \"{Path.Combine(_paths.Env, "dotver.sh")}\""
         };
+
+    private string? TryInstallNativeShim()
+    {
+        var source = _environment.ProcessPath;
+        if (!_environment.IsSingleFileExecutable || !File.Exists(source))
+        {
+            return null;
+        }
+
+        var target = Path.Combine(_paths.Shims, "dotnet.exe");
+        var comparison = StringComparison.OrdinalIgnoreCase;
+        if (string.Equals(Path.GetFullPath(source), Path.GetFullPath(target), comparison))
+        {
+            // Running as the shim itself: nothing to copy onto itself.
+            return target;
+        }
+
+        foreach (var leftover in Directory.EnumerateFiles(_paths.Shims, "dotnet.exe.*.old"))
+        {
+            DeleteQuietly(leftover);
+        }
+
+        var sourceInfo = new FileInfo(source);
+        var targetInfo = new FileInfo(target);
+        if (targetInfo is { Exists: true, LinkTarget: null } &&
+            targetInfo.Length == sourceInfo.Length &&
+            targetInfo.LastWriteTimeUtc == sourceInfo.LastWriteTimeUtc)
+        {
+            return target;
+        }
+
+        // Copy next to the target, then swap: the shim is never half-written.
+        var temp = Path.Combine(_paths.Shims, $".dotnet.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.Copy(source, temp);
+            try
+            {
+                File.Move(temp, target, overwrite: true);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // A running image cannot be overwritten on Windows, but it can
+                // be renamed aside (the same trick self-update uses).
+                var parked = $"{target}.{Guid.NewGuid():N}.old";
+                File.Move(target, parked);
+                File.Move(temp, target);
+                DeleteQuietly(parked);
+            }
+
+            return target;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            DeleteQuietly(temp);
+
+            // An older copy that is still in place keeps working (it is a whole
+            // dotver); with none at all, fall back to the batch shim.
+            return File.Exists(target) ? target : null;
+        }
+    }
+
+    private static void DeleteQuietly(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Still in use; the next run removes it.
+        }
+    }
 
     private string WriteFile(string name, string content)
     {

@@ -66,6 +66,69 @@ public sealed class InterceptorServiceTests
         Assert.True(Path.IsPathFullyQualified(spec.FileName));
     }
 
+    [Fact]
+    public async Task Intercept_PassThrough_InheritsTheTerminalAndCountsTheHop()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var config = new InMemoryConfigStore(new DotVerConfig("8.0.412", null, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), []));
+        var processRunner = new FakeProcessRunner();
+        var interceptor = CreateInterceptor(sandbox.CreateEnvironment(), config, processRunner);
+
+        await interceptor.ExecuteAsync(["build"], CancellationToken.None);
+
+        var spec = Assert.Single(processRunner.Invocations);
+        // A shim must stream: capturing a whole `dotnet build` in memory and
+        // printing it at exit hides progress and has no upper bound.
+        Assert.True(spec.InheritStandardIo);
+        Assert.Equal("1", spec.EnvironmentVariables?["DOTVER_INTERCEPT_DEPTH"]);
+    }
+
+    [Fact]
+    public async Task Intercept_StopsAChainOfShimsThatKeepFindingEachOther()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var config = new InMemoryConfigStore(new DotVerConfig("8.0.412", null, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), []));
+        var environment = sandbox.CreateEnvironment();
+        environment.SetUserEnvironmentVariable("DOTVER_INTERCEPT_DEPTH", "32");
+        var processRunner = new FakeProcessRunner();
+        var interceptor = CreateInterceptor(environment, config, processRunner);
+
+        var result = await interceptor.ExecuteAsync(["build"], CancellationToken.None);
+
+        Assert.Empty(processRunner.Invocations);
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("recursion", result.StandardError, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Intercept_PathFallback_SkipsAScriptLauncherThatIsNotAHost()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        // What a package manager puts on PATH: `dotnet` linked to a script that
+        // calls dotver again. Taking it for the real host would never terminate.
+        var launcherDirectory = sandbox.CreateDirectory("node_modules-bin");
+        var launcher = Path.Combine(sandbox.CreateDirectory("package"), "dotnet.js");
+        File.WriteAllText(launcher, "#!/usr/bin/env node\n");
+        if (!SymlinkSupport.TryCreateFile(Path.Combine(launcherDirectory, "dotnet"), launcher))
+        {
+            return; // symlink creation needs a privilege this runner lacks
+        }
+
+        var tools = sandbox.CreateDirectory("tools");
+        var realHost = Path.Combine(tools, "dotnet");
+        File.WriteAllText(realHost, "host");
+        environment.SetUserEnvironmentVariable("PATH", string.Join(Path.PathSeparator, launcherDirectory, tools));
+        var processRunner = new FakeProcessRunner();
+        var interceptor = CreateInterceptor(environment, new InMemoryConfigStore(DotVerConfig.Empty), processRunner);
+
+        await interceptor.ExecuteAsync(["build"], CancellationToken.None);
+
+        Assert.Equal(realHost, Assert.Single(processRunner.Invocations).FileName);
+    }
+
     private static InterceptorService CreateInterceptor(TestEnvironmentContext environment, InMemoryConfigStore config, FakeProcessRunner processRunner)
     {
         var paths = DotVerPaths.From(environment);

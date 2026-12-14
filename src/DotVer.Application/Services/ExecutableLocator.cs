@@ -14,7 +14,18 @@ public static class ExecutableLocator
     /// <paramref name="excludedDirectories"/> even when they are on PATH (e.g. dotver's own
     /// shims directory when the shim is looking for the real host).
     /// </summary>
-    public static string? FindOnPath(IEnvironmentContext environment, string fileName, IReadOnlyCollection<string>? excludedDirectories)
+    public static string? FindOnPath(IEnvironmentContext environment, string fileName, IReadOnlyCollection<string>? excludedDirectories) =>
+        FindOnPath(environment, fileName, excludedDirectories, isAcceptable: null);
+
+    /// <summary>
+    /// Like the overload above, additionally skipping candidates
+    /// <paramref name="isAcceptable"/> rejects and continuing with the next PATH entry.
+    /// </summary>
+    public static string? FindOnPath(
+        IEnvironmentContext environment,
+        string fileName,
+        IReadOnlyCollection<string>? excludedDirectories,
+        Func<string, bool>? isAcceptable)
     {
         ArgumentNullException.ThrowIfNull(environment);
         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
@@ -49,7 +60,7 @@ public static class ExecutableLocator
             }
 
             var candidate = Path.Combine(fullEntry, fileName);
-            if (File.Exists(candidate))
+            if (File.Exists(candidate) && (isAcceptable is null || isAcceptable(candidate)))
             {
                 return candidate;
             }
