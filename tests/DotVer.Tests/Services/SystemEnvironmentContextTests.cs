@@ -50,6 +50,27 @@ public sealed class SystemEnvironmentContextTests
             Directory.CreateSymbolicLink(first, middle);
             Assert.True(context.IsWritableByOthers(Path.Combine(first, "home")));
 
+            // A link between two private places changes nothing.
+            var plain = Path.Combine(privateBase, "plain");
+            Directory.CreateSymbolicLink(plain, real);
+            Assert.False(context.IsWritableByOthers(Path.Combine(plain, "home")));
+
+            // A relative link is resolved from where its parent REALLY is, and
+            // ".." is a real step up from there. `via` leads to phys/y, and
+            // phys/y/up points at "../w/deep": the kernel ends in phys/w/deep,
+            // inside a world-writable phys/w. Read as text, the same link is
+            // privateBase/w/deep, which does not exist and looks harmless.
+            var phys = Directory.CreateDirectory(Path.Combine(privateBase, "phys")).FullName;
+            var y = Directory.CreateDirectory(Path.Combine(phys, "y")).FullName;
+            var w = Directory.CreateDirectory(Path.Combine(phys, "w")).FullName;
+            var deep = Directory.CreateDirectory(Path.Combine(w, "deep")).FullName;
+            File.SetUnixFileMode(deep, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(w, (UnixFileMode)511);
+            Directory.CreateSymbolicLink(Path.Combine(y, "up"), "../w/deep");
+            var via = Path.Combine(privateBase, "via");
+            Directory.CreateSymbolicLink(via, y);
+            Assert.True(context.IsWritableByOthers(Path.Combine(via, "up", "home")));
+
             // Group-writable is only fine for the user's own private group (gid == uid).
             var groupWritable = Directory.CreateDirectory(Path.Combine(privateBase, "group")).FullName;
             File.SetUnixFileMode(groupWritable, (UnixFileMode)509); // rwxrwxr-x
@@ -69,6 +90,63 @@ public sealed class SystemEnvironmentContextTests
             var output = process.StandardOutput.ReadToEnd().Trim();
             process.WaitForExit();
             return output;
+        }
+    }
+
+    [Fact]
+    public void IsWritableByOthers_OnLinux_ReadsPosixAcls()
+    {
+        const string setfacl = "/usr/bin/setfacl";
+        if (!OperatingSystem.IsLinux() || !File.Exists(setfacl))
+        {
+            return; // POSIX ACLs, and the tool that sets them
+        }
+
+        var context = new SystemEnvironmentContext();
+        var ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        var privateBase = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotver-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(privateBase);
+        try
+        {
+            File.SetUnixFileMode(privateBase, ownerOnly);
+            var home = Directory.CreateDirectory(Path.Combine(privateBase, "home")).FullName;
+            File.SetUnixFileMode(home, ownerOnly);
+            var readable = Directory.CreateDirectory(Path.Combine(privateBase, "readable")).FullName;
+            File.SetUnixFileMode(readable, ownerOnly);
+            var parent = Directory.CreateDirectory(Path.Combine(privateBase, "parent")).FullName;
+            File.SetUnixFileMode(parent, ownerOnly);
+            Assert.False(context.IsWritableByOthers(home));
+
+            // Another account (65534, "nobody") gets write access through an ACL
+            // entry. The mode bits alone still read as "owner and own group".
+            if (Run(setfacl, "-m", "u:65534:rwx", home) != 0)
+            {
+                return; // this file system has no ACLs
+            }
+
+            Assert.True(context.IsWritableByOthers(home));
+
+            // The same account may only read: nothing it can change.
+            Assert.Equal(0, Run(setfacl, "-m", "u:65534:r-x", readable));
+            Assert.False(context.IsWritableByOthers(readable));
+
+            // A default ACL says nothing about the directory itself; it is
+            // what everything created in it starts with.
+            Assert.Equal(0, Run(setfacl, "-d", "-m", "u:65534:rwx", parent));
+            Assert.True(context.IsWritableByOthers(Path.Combine(parent, "not-created-yet")));
+        }
+        finally
+        {
+            Directory.Delete(privateBase, recursive: true);
+        }
+
+        static int Run(string file, params string[] arguments)
+        {
+            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file, arguments) { RedirectStandardError = true })!;
+            process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            return process.ExitCode;
         }
     }
 
@@ -123,6 +201,86 @@ public sealed class SystemEnvironmentContextTests
         {
             root.Delete(recursive: true);
         }
+    }
+
+    [Fact]
+    public void IsWritableByOthers_OnWindows_ExaminesLinksAndWhereTheyReallyLead()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return; // ACLs only
+        }
+
+        var context = new SystemEnvironmentContext();
+        var root = Directory.CreateDirectory(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotver-test-" + Guid.NewGuid().ToString("N")));
+        try
+        {
+            var real = root.CreateSubdirectory("real");
+            var plain = Path.Combine(root.FullName, "plain");
+            if (!SymlinkSupport.TryCreateDirectory(plain, real.FullName))
+            {
+                return; // creating links needs Developer Mode or elevation
+            }
+
+            // A link between two private places changes nothing.
+            Assert.False(context.IsWritableByOthers(Path.Combine(plain, "home")));
+
+            // The link is an object with permissions of its own. Whoever may
+            // rewrite its attributes can point it somewhere else, although
+            // neither the directory it is in nor its target grant them anything.
+            var retargetable = new DirectoryInfo(Path.Combine(root.FullName, "retargetable"));
+            Directory.CreateSymbolicLink(retargetable.FullName, real.FullName);
+            GrantLocalUsers(retargetable, System.Security.AccessControl.FileSystemRights.WriteAttributes, System.Security.AccessControl.InheritanceFlags.None);
+            Assert.True(context.IsWritableByOthers(Path.Combine(retargetable.FullName, "home")));
+            // The entry went onto the link, not onto what it points at.
+            Assert.False(context.IsWritableByOthers(Path.Combine(real.FullName, "home")));
+
+            // A relative link is resolved from where its parent REALLY is, and
+            // ".." is a real step up from there. `via` leads to phys\y, and
+            // phys\y\up points at "..\w\deep": Windows ends in phys\w\deep,
+            // inside a phys\w that every local user may modify. Read as text,
+            // the same link is root\w\deep, which does not exist.
+            var phys = root.CreateSubdirectory("phys");
+            var y = phys.CreateSubdirectory("y");
+            var w = phys.CreateSubdirectory("w");
+            GrantLocalUsers(w, System.Security.AccessControl.FileSystemRights.Modify,
+                System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit);
+            var deep = w.CreateSubdirectory("deep");
+            var ownerOnly = new System.Security.AccessControl.DirectorySecurity();
+            ownerOnly.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            ownerOnly.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                System.Security.Principal.WindowsIdentity.GetCurrent().User!,
+                System.Security.AccessControl.FileSystemRights.FullControl,
+                System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+                System.Security.AccessControl.PropagationFlags.None,
+                System.Security.AccessControl.AccessControlType.Allow));
+            deep.SetAccessControl(ownerOnly);
+            Directory.CreateSymbolicLink(Path.Combine(y.FullName, "up"), Path.Combine("..", "w", "deep"));
+            var via = Path.Combine(root.FullName, "via");
+            Directory.CreateSymbolicLink(via, y.FullName);
+            Assert.True(context.IsWritableByOthers(Path.Combine(via, "up", "home")));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static void GrantLocalUsers(
+        DirectoryInfo directory,
+        System.Security.AccessControl.FileSystemRights rights,
+        System.Security.AccessControl.InheritanceFlags inheritance)
+    {
+        var security = directory.GetAccessControl();
+        security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+            new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null),
+            rights,
+            inheritance,
+            System.Security.AccessControl.PropagationFlags.None,
+            System.Security.AccessControl.AccessControlType.Allow));
+        directory.SetAccessControl(security);
     }
 
     [Fact]
