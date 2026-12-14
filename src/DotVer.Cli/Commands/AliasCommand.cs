@@ -25,7 +25,8 @@ internal sealed class AliasCommand : AsyncCommandBase<AliasSettings>
             table.AddColumn("Version");
             foreach (var alias in config.Aliases.OrderBy(static pair => pair.Key, StringComparer.OrdinalIgnoreCase))
             {
-                table.AddRow(alias.Key, alias.Value);
+                // Text cells: an alias saved by an older dotver may hold anything.
+                table.AddRow(new Text(TerminalText.Sanitize(alias.Key)), new Text(TerminalText.Sanitize(alias.Value)));
             }
 
             Console.Write(table);
@@ -33,7 +34,7 @@ internal sealed class AliasCommand : AsyncCommandBase<AliasSettings>
         }
 
         await _stateService.AddAliasAsync(settings.Name, settings.Version, CancellationToken.None).ConfigureAwait(false);
-        Console.MarkupLine($"[green]Alias[/] [aqua]{settings.Name}[/] -> [aqua]{settings.Version}[/]");
+        Console.MarkupLine($"[green]Alias[/] [aqua]{Markup.Escape(TerminalText.Sanitize(settings.Name.Trim()))}[/] -> [aqua]{Markup.Escape(TerminalText.Sanitize(settings.Version))}[/]");
         return 0;
     }
 }

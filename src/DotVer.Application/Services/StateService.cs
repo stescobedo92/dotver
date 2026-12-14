@@ -67,10 +67,21 @@ public sealed class StateService : IStateService
 
     public async Task AddAliasAsync(string alias, string versionToken, CancellationToken cancellationToken)
     {
-        if (ReservedAliasNames.Contains(alias.Trim(), StringComparer.OrdinalIgnoreCase))
+        alias = alias?.Trim() ?? string.Empty;
+        if (ReservedAliasNames.Contains(alias, StringComparer.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException(
-                $"'{alias.Trim()}' is a reserved token and cannot be used as an alias (reserved: {string.Join(", ", ReservedAliasNames)}).");
+                $"'{alias}' is a reserved token and cannot be used as an alias (reserved: {string.Join(", ", ReservedAliasNames)}).");
+        }
+
+        // An alias is resolved BEFORE versions, so one that reads like a version
+        // ("8.0", "8.0.412") would silently redirect that version; and the name
+        // travels to terminals, completions and JSON, so it stays a plain identifier.
+        if (!IsValidAliasName(alias))
+        {
+            throw new InvalidOperationException(
+                $"'{TerminalText.Sanitize(alias)}' is not a valid alias name: use letters, digits, '.', '_' and '-', start with a letter or digit, " +
+                "and do not use something that reads as a version (8, 8.0, 8.0.412).");
         }
 
         var config = await _configStore.LoadAsync(cancellationToken).ConfigureAwait(false);
@@ -81,6 +92,13 @@ public sealed class StateService : IStateService
         config.Aliases[alias] = sdk.Version.Raw;
         await _configStore.SaveAsync(config, cancellationToken).ConfigureAwait(false);
     }
+
+    public static bool IsValidAliasName(string? alias) =>
+        alias is { Length: >= 1 and <= 64 } &&
+        char.IsAsciiLetterOrDigit(alias[0]) &&
+        alias.All(static c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-') &&
+        !alias.All(static c => char.IsAsciiDigit(c) || c == '.') &&
+        !SdkVersion.TryParse(alias, out _);
 
     public async Task RemoveAliasAsync(string alias, CancellationToken cancellationToken)
     {

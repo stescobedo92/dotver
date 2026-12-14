@@ -28,6 +28,37 @@ public sealed class EnvironmentBootstrapServiceTests
     }
 
     [Fact]
+    public async Task UnixBootstrap_WritesTheProfileSnippetAsASingleQuotedLiteral()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        environment.SetUserEnvironmentVariable("DOTVER_HOME", Path.Combine(sandbox.Root, "ho$(touch pwned)me", ".dotver"));
+        var paths = DotVerPaths.From(environment);
+        var bootstrap = new EnvironmentBootstrapService(paths, environment, new ShimService(paths, environment));
+
+        await bootstrap.EnsureConfiguredAsync(CancellationToken.None);
+
+        var bashrc = File.ReadAllText(Path.Combine(environment.HomeDirectory, ".bashrc"));
+        // `source "…$(touch pwned)…"` would run the substitution at every shell start.
+        Assert.Contains("source '" + Path.Combine(paths.Env, "dotver.sh") + "'", bashrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("source \"", bashrc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task WindowsBootstrap_WritesTheProfileSnippetAsASingleQuotedLiteral()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        var bootstrap = new EnvironmentBootstrapService(paths, environment, new ShimService(paths, environment));
+
+        await bootstrap.EnsureConfiguredAsync(CancellationToken.None);
+
+        var profile = File.ReadAllText(Path.Combine(environment.DocumentsDirectory, "PowerShell", "Microsoft.PowerShell_profile.ps1"));
+        Assert.Contains(". '" + Path.Combine(paths.Env, "dotver.ps1") + "'", profile, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task UnixBootstrap_DoesNotReAddSnippetTheUserRemoved()
     {
         using var sandbox = new TestSandbox(TestPlatform.Linux);

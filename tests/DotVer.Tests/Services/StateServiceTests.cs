@@ -32,6 +32,49 @@ public sealed class StateServiceTests
         Assert.Contains("lts", outcome.RemovedAliases);
     }
 
+    [Theory]
+    [InlineData("8.0.412")]      // would shadow the version it spells
+    [InlineData("8.0")]          // would shadow a channel prefix
+    [InlineData("8")]
+    [InlineData("my alias")]
+    [InlineData("[red]x")]
+    [InlineData("-x")]
+    [InlineData("a\u001b[2J")]
+    [InlineData("a;b")]
+    public async Task AddAlias_RejectsNamesThatAreNotPlainIdentifiers(string name)
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var configStore = new InMemoryConfigStore(DotVerConfig.Empty);
+        var environment = sandbox.CreateEnvironment();
+        var inventory = new InventoryService(DotVerPaths.From(environment), environment, configStore);
+        var stateService = new StateService(configStore, new VersionResolver(), inventory, DotVerPaths.From(environment), environment);
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => stateService.AddAliasAsync(name, "8.0.412", CancellationToken.None));
+
+        Assert.DoesNotContain(exception.Message, static c => char.IsControl(c));
+        Assert.Empty((await configStore.LoadAsync(CancellationToken.None)).Aliases);
+    }
+
+    [Theory]
+    [InlineData("lts")]
+    [InlineData("work.sdk")]
+    [InlineData("net8-team_a")]
+    public async Task AddAlias_AcceptsPlainIdentifiers(string name)
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var configStore = new InMemoryConfigStore(DotVerConfig.Empty);
+        var environment = sandbox.CreateEnvironment();
+        var inventory = new InventoryService(DotVerPaths.From(environment), environment, configStore);
+        var stateService = new StateService(configStore, new VersionResolver(), inventory, DotVerPaths.From(environment), environment);
+
+        await stateService.AddAliasAsync(name, "8.0.412", CancellationToken.None);
+
+        Assert.Equal("8.0.412", (await configStore.LoadAsync(CancellationToken.None)).Aliases[name]);
+    }
+
     [Fact]
     public async Task UninstallManaged_FallbackNeverLandsOnForeignArchitecture()
     {

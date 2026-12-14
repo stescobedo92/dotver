@@ -28,6 +28,24 @@ public sealed class ShellEnvTests
         Assert.Throws<ArgumentException>(() => EnvScript.Render(shell, sdk));
     }
 
+    // PowerShell ends a single-quoted string at ANY of these characters, not
+    // only at the ASCII apostrophe; all of them are legal in file names.
+    [Theory]
+    [InlineData('\'')]
+    [InlineData('\u2018')]
+    [InlineData('\u2019')]
+    [InlineData('\u201A')]
+    [InlineData('\u201B')]
+    public void EnvScript_PowerShell_DoublesEveryCharacterPowerShellTreatsAsASingleQuote(char quote)
+    {
+        var root = "C:\\sdks\\a" + quote + "; calc; " + quote + "b\\8.0.412";
+
+        var script = EnvScript.Render(ShellKind.PowerShell, Sdk(root));
+
+        var literal = "'C:\\sdks\\a" + quote + quote + "; calc; " + quote + quote + "b\\8.0.412'";
+        Assert.Contains("$env:DOTNET_ROOT = " + literal, script, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void EnvScript_Cmd_WithExclamation_Throws()
     {

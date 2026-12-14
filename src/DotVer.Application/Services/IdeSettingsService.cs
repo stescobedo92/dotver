@@ -15,16 +15,21 @@ public sealed class IdeSettingsService : IIdeSettingsService
 
     // VS Code writes JSONC; the strict pass only detects comments so the user
     // can be told they were not preserved (JsonNode cannot round-trip them).
+    // Neither pass accepts a repeated property name: the mutable JSON tree
+    // would throw on it with the name echoed verbatim, and writing the file
+    // back would silently keep only one of the duplicates.
     private static readonly JsonDocumentOptions LenientOptions = new()
     {
         CommentHandling = JsonCommentHandling.Skip,
-        AllowTrailingCommas = true
+        AllowTrailingCommas = true,
+        AllowDuplicateProperties = false
     };
 
     private static readonly JsonDocumentOptions StrictOptions = new()
     {
         CommentHandling = JsonCommentHandling.Disallow,
-        AllowTrailingCommas = true
+        AllowTrailingCommas = true,
+        AllowDuplicateProperties = false
     };
 
     private static readonly JsonSerializerOptions WriteOptions = new() { WriteIndented = true };
@@ -107,7 +112,9 @@ public sealed class IdeSettingsService : IIdeSettingsService
         }
         catch (JsonException exception)
         {
-            throw new InvalidOperationException($"'{TerminalText.Sanitize(target)}' is not valid JSON; refusing to overwrite it. {exception.Message}", exception);
+            throw new InvalidOperationException(
+                $"'{TerminalText.Sanitize(target)}' is not valid JSON or repeats a property name; refusing to overwrite it. {TerminalText.Sanitize(exception.Message)}",
+                exception);
         }
 
         return node as JsonObject

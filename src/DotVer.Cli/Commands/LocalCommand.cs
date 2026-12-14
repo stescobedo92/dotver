@@ -49,11 +49,11 @@ internal sealed class LocalCommand : AsyncCommandBase<LocalSettings>
 
             if (cleared.Cleared)
             {
-                Console.MarkupLine($"[green]Pin removed[/] [grey]{Markup.Escape(cleared.FilePath)}[/]{(cleared.FileDeleted ? " [grey](file deleted)[/]" : string.Empty)}");
+                Console.MarkupLine($"[green]Pin removed[/] [grey]{Markup.Escape(TerminalText.Sanitize(cleared.FilePath))}[/]{(cleared.FileDeleted ? " [grey](file deleted)[/]" : string.Empty)}");
             }
             else
             {
-                Console.MarkupLine($"[yellow]No sdk pin to remove in[/] {Markup.Escape(cleared.FilePath)}");
+                Console.MarkupLine($"[yellow]No sdk pin to remove in[/] {Markup.Escape(TerminalText.Sanitize(cleared.FilePath))}");
             }
 
             return 0;
@@ -151,7 +151,7 @@ internal sealed class LocalCommand : AsyncCommandBase<LocalSettings>
         }
 
         Console.MarkupLine($"[green]Local[/] -> [aqua]{Markup.Escape(version ?? "(none)")}[/]{(rollForwardText is null ? string.Empty : $" [grey](rollForward: {Markup.Escape(rollForwardText)})[/]")}");
-        Console.MarkupLine($"[grey]{Markup.Escape(filePath ?? string.Empty)}[/]");
+        Console.MarkupLine($"[grey]{Markup.Escape(TerminalText.Sanitize(filePath))}[/]");
         if (!installed)
         {
             Console.MarkupLine("[yellow]That SDK is not installed yet.[/] Run [aqua]dotver ensure[/] to install it from this pin.");

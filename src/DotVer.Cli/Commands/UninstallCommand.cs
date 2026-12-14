@@ -25,12 +25,12 @@ internal sealed class UninstallCommand : AsyncCommandBase<UninstallSettings>
         var table = new Table().Border(TableBorder.Rounded);
         table.AddColumn("Step");
         table.AddColumn("Value");
-        table.AddRow("SDK removed", outcome.RemovedVersion);
-        table.AddRow("Directory", outcome.RemovedDirectory ? "removed" : "not found");
-        table.AddRow("Current", outcome.NewCurrentVersion ?? "(unset)");
-        table.AddRow("Default", outcome.NewDefaultVersion ?? "(unset)");
-        table.AddRow("Aliases removed", outcome.RemovedAliases.Count.ToString());
-        table.AddRow("Shims", bootstrap.ShimsDirectory);
+        table.AddRow(new Text("SDK removed"), new Text(TerminalText.Sanitize(outcome.RemovedVersion)));
+        table.AddRow(new Text("Directory"), new Text(outcome.RemovedDirectory ? "removed" : "not found"));
+        table.AddRow(new Text("Current"), new Text(TerminalText.Sanitize(outcome.NewCurrentVersion ?? "(unset)")));
+        table.AddRow(new Text("Default"), new Text(TerminalText.Sanitize(outcome.NewDefaultVersion ?? "(unset)")));
+        table.AddRow(new Text("Aliases removed"), new Text(outcome.RemovedAliases.Count.ToString()));
+        table.AddRow(new Text("Shims"), new Text(TerminalText.Sanitize(bootstrap.ShimsDirectory)));
         Console.Write(table);
         return 0;
     }

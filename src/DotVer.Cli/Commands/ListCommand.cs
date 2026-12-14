@@ -44,14 +44,16 @@ internal sealed class ListCommand : AsyncCommandBase<ListSettings>
 
         foreach (var sdk in filtered)
         {
+            // Text cells for everything that comes from disk: a path with
+            // [brackets] is not markup, and control characters never reach the terminal.
             table.AddRow(
-                sdk.Version.Raw,
-                Flag(selection.Installation?.Version.Raw == sdk.Version.Raw),
-                Flag(string.Equals(config.DefaultVersion, sdk.Version.Raw, StringComparison.OrdinalIgnoreCase)),
-                Flag(sdk.IsManaged),
-                Flag(sdk.CanBeUsedDirectly),
-                sdk.Origin.ToString(),
-                sdk.SdkRoot);
+                new Text(sdk.Version.Raw),
+                new Markup(Flag(selection.Installation?.Version.Raw == sdk.Version.Raw)),
+                new Markup(Flag(string.Equals(config.DefaultVersion, sdk.Version.Raw, StringComparison.OrdinalIgnoreCase))),
+                new Markup(Flag(sdk.IsManaged)),
+                new Markup(Flag(sdk.CanBeUsedDirectly)),
+                new Text(sdk.Origin.ToString()),
+                new Text(TerminalText.Sanitize(sdk.SdkRoot)));
         }
 
         Console.Write(table);

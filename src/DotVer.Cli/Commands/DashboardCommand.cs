@@ -40,10 +40,10 @@ internal sealed class DashboardCommand : AsyncCommandBase
             var summary = new Grid();
             summary.AddColumn();
             summary.AddColumn();
-            summary.AddRow("[grey]Current[/]", $"[aqua]{selection.Installation?.Version.Raw ?? "system"}[/]");
-            summary.AddRow("[grey]Default[/]", $"[aqua]{config.DefaultVersion ?? "(unset)"}[/]");
-            summary.AddRow("[grey]Reason[/]", selection.Reason);
-            summary.AddRow("[grey]Managed[/]", inventory.Count(static sdk => sdk.IsManaged).ToString());
+            summary.AddRow(new Markup("[grey]Current[/]"), new Markup($"[aqua]{Markup.Escape(selection.Installation?.Version.Raw ?? "system")}[/]"));
+            summary.AddRow(new Markup("[grey]Default[/]"), new Markup($"[aqua]{Markup.Escape(TerminalText.Sanitize(config.DefaultVersion ?? "(unset)"))}[/]"));
+            summary.AddRow(new Markup("[grey]Reason[/]"), new Text(TerminalText.Sanitize(selection.Reason)));
+            summary.AddRow(new Markup("[grey]Managed[/]"), new Text(inventory.Count(static sdk => sdk.IsManaged).ToString()));
 
             Console.Write(new Panel(summary).Header("Status").BorderColor(Color.Grey));
 
@@ -99,8 +99,8 @@ internal sealed class DashboardCommand : AsyncCommandBase
         grid.AddRow("SDKs detected", inventory.Count.ToString());
         grid.AddRow("Managed SDKs", inventory.Count(static sdk => sdk.IsManaged).ToString());
         grid.AddRow("Direct-select SDKs", inventory.Count(static sdk => sdk.CanBeUsedDirectly).ToString());
-        grid.AddRow("Current", selection.Installation?.Version.Raw ?? "system");
-        grid.AddRow("Default", config.DefaultVersion ?? "(unset)");
+        grid.AddRow(new Text("Current"), new Text(selection.Installation?.Version.Raw ?? "system"));
+        grid.AddRow(new Text("Default"), new Text(TerminalText.Sanitize(config.DefaultVersion ?? "(unset)")));
         grid.AddRow("Aliases", config.Aliases.Count.ToString());
         grid.AddRow("Warning", inventory.Any(static sdk => !sdk.CanBeUsedDirectly) ? "There are multi-SDK roots that serve only for detection/inspection." : "None");
 
@@ -118,10 +118,10 @@ internal sealed class DashboardCommand : AsyncCommandBase
         foreach (var sdk in inventory)
         {
             table.AddRow(
-                sdk.Version.Raw,
-                sdk.Origin.ToString(),
-                sdk.CanBeUsedDirectly ? "[green]yes[/]" : "[yellow]inspect-only[/]",
-                sdk.HostRoot);
+                new Text(sdk.Version.Raw),
+                new Text(sdk.Origin.ToString()),
+                new Markup(sdk.CanBeUsedDirectly ? "[green]yes[/]" : "[yellow]inspect-only[/]"),
+                new Text(TerminalText.Sanitize(sdk.HostRoot)));
         }
 
         Console.Write(table);

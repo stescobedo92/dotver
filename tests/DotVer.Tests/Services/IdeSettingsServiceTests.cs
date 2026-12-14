@@ -112,6 +112,22 @@ public sealed class IdeSettingsServiceTests
     }
 
     [Fact]
+    public void WriteVsCode_OnDuplicatePropertyNames_RefusesWithoutEchoingControlCharacters()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var sdk = sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var project = sandbox.CreateDirectory("project");
+        var vscode = Directory.CreateDirectory(Path.Combine(project, ".vscode")).FullName;
+        const string content = """{"k\u001b]0;owned\u0007":1,"k\u001b]0;owned\u0007":2}""";
+        File.WriteAllText(Path.Combine(vscode, "settings.json"), content);
+
+        var exception = Assert.Throws<InvalidOperationException>(() => new IdeSettingsService().WriteVsCode(project, sdk));
+
+        Assert.DoesNotContain(exception.Message, static c => char.IsControl(c));
+        Assert.Equal(content, File.ReadAllText(Path.Combine(vscode, "settings.json")));
+    }
+
+    [Fact]
     public void WriteVsCode_RefusesSettingsThatAreNotAnObject()
     {
         using var sandbox = new TestSandbox(TestPlatform.Windows);

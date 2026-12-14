@@ -124,7 +124,7 @@ if (!wantsHelp && isExec)
     }
     catch (Exception exception) when (exception is InvalidOperationException or ArgumentException or IOException or System.ComponentModel.Win32Exception)
     {
-        Console.Error.WriteLine($"Error: {exception.Message}");
+        Console.Error.WriteLine("Error: " + TerminalText.Sanitize(exception.Message));
         return 1;
     }
 }
@@ -191,7 +191,7 @@ if (!wantsHelp && isEach)
     }
     catch (Exception exception) when (exception is InvalidOperationException or ArgumentException)
     {
-        Console.Error.WriteLine($"Error: {exception.Message}");
+        Console.Error.WriteLine("Error: " + TerminalText.Sanitize(exception.Message));
         return 2;
     }
 }
@@ -202,6 +202,10 @@ app.Configure(config =>
     config.SetApplicationName("dotver");
     config.CaseSensitivity(CaseSensitivity.None);
     config.UseStrictParsing();
+
+    // Every failure goes through one renderer that strips terminal control
+    // characters and never treats the message as markup.
+    config.SetExceptionHandler((exception, _) => ErrorRenderer.Render(AnsiConsole.Console, exception));
 
     config.AddCommand<DashboardCommand>("dashboard")
         .WithAlias("home")

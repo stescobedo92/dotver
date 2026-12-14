@@ -304,7 +304,7 @@ public sealed class EnvironmentBootstrapService : IEnvironmentBootstrapService
         };
 
         var changed = false;
-        var snippet = $". \"{Path.Combine(_paths.Env, "dotver.ps1")}\"";
+        var snippet = _shimService.RenderEnvSnippet(ShellKind.PowerShell);
         foreach (var profile in profiles)
         {
             if (EnsureProfileContains(profile, snippet, record))
@@ -337,9 +337,8 @@ public sealed class EnvironmentBootstrapService : IEnvironmentBootstrapService
         var changed = false;
         foreach (var profile in targets)
         {
-            var sourceSnippet = profile.EndsWith("config.fish", StringComparison.OrdinalIgnoreCase)
-                ? $"source \"{Path.Combine(_paths.Env, "dotver.fish")}\""
-                : $"source \"{Path.Combine(_paths.Env, "dotver.sh")}\"";
+            var sourceSnippet = _shimService.RenderEnvSnippet(
+                profile.EndsWith("config.fish", StringComparison.OrdinalIgnoreCase) ? ShellKind.Fish : ShellKind.Bash);
             if (EnsureProfileContains(profile, sourceSnippet, record))
             {
                 profilesUpdated.Add(profile);

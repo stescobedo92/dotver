@@ -18,7 +18,7 @@ internal sealed class UnaliasCommand : AsyncCommandBase<UnaliasSettings>
     public override async Task<int> ExecuteAsync(CommandContext context, UnaliasSettings settings)
     {
         await _stateService.RemoveAliasAsync(settings.Name, CancellationToken.None).ConfigureAwait(false);
-        Console.MarkupLine($"[green]Alias removed:[/] {settings.Name}");
+        Console.MarkupLine($"[green]Alias removed:[/] {Markup.Escape(TerminalText.Sanitize(settings.Name))}");
         return 0;
     }
 }

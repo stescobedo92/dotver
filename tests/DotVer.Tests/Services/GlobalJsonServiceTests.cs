@@ -251,6 +251,52 @@ public sealed class GlobalJsonServiceTests
         Assert.Null(GlobalJsonService.LinuxNoFollowFlag(System.Runtime.InteropServices.Architecture.Wasm));
     }
 
+    // A repeated property name makes JsonObject throw an ArgumentException whose
+    // message carries the name verbatim; JSON escapes let that name hold raw
+    // terminal control sequences.
+    [Theory]
+    [InlineData("""{"sdk":{"version":"8.0.100"},"k\u001b]0;owned\u0007":1,"k\u001b]0;owned\u0007":2}""")]
+    [InlineData("""{"sdk":{"version":"8.0.100","k\u001b[2J":1,"k\u001b[2J":2}}""")]
+    public void WritePin_OnDuplicatePropertyNames_RefusesWithoutEchoingControlCharacters(string content)
+    {
+        using var sandbox = new TestSandbox();
+        var repo = sandbox.CreateDirectory("repo");
+        var path = Path.Combine(repo, "global.json");
+        File.WriteAllText(path, content);
+
+        var exception = Assert.Throws<InvalidOperationException>(
+            () => new GlobalJsonService().WritePin(repo, SdkVersion.Parse("9.0.100"), null));
+
+        Assert.DoesNotContain(exception.Message, static c => char.IsControl(c));
+        Assert.Equal(content, File.ReadAllText(path));
+    }
+
+    [Fact]
+    public void ClearPin_OnDuplicatePropertyNames_RefusesWithoutEchoingControlCharacters()
+    {
+        using var sandbox = new TestSandbox();
+        var repo = sandbox.CreateDirectory("repo");
+        var path = Path.Combine(repo, "global.json");
+        const string content = """{"sdk":{"version":"8.0.100"},"k\u001b]0;owned\u0007":1,"k\u001b]0;owned\u0007":2}""";
+        File.WriteAllText(path, content);
+
+        var exception = Assert.Throws<InvalidOperationException>(() => new GlobalJsonService().ClearPin(repo));
+
+        Assert.DoesNotContain(exception.Message, static c => char.IsControl(c));
+        Assert.Equal(content, File.ReadAllText(path));
+    }
+
+    [Fact]
+    public void TryFind_StillReadsAPinFromAFileWithDuplicateNames()
+    {
+        // Selection stays as lenient as the .NET host: only rewriting is refused.
+        using var sandbox = new TestSandbox();
+        var repo = sandbox.CreateDirectory("repo");
+        File.WriteAllText(Path.Combine(repo, "global.json"), """{"sdk":{"version":"8.0.100"},"a":1,"a":2}""");
+
+        Assert.Equal("8.0.100", new GlobalJsonService().TryFind(repo)?.Version.Raw);
+    }
+
     [Fact]
     public void WritePin_OnUtf8BomPrefixedFile_PreservesExistingProperties()
     {

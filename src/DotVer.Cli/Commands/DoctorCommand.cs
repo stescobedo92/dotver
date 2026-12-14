@@ -52,8 +52,8 @@ internal sealed class DoctorCommand : AsyncCommandBase<DoctorSettings>
         grid.AddRow("SDKs detected", inventory.Count.ToString());
         grid.AddRow("Managed SDKs", inventory.Count(static sdk => sdk.IsManaged).ToString());
         grid.AddRow("Direct-select SDKs", inventory.Count(static sdk => sdk.CanBeUsedDirectly).ToString());
-        grid.AddRow("Current", selection.Installation?.Version.Raw ?? "system");
-        grid.AddRow("Default", config.DefaultVersion ?? "(unset)");
+        grid.AddRow(new Text("Current"), new Text(selection.Installation?.Version.Raw ?? "system"));
+        grid.AddRow(new Text("Default"), new Text(TerminalText.Sanitize(config.DefaultVersion ?? "(unset)")));
         grid.AddRow("Aliases", config.Aliases.Count.ToString());
         grid.AddRow("Issues", diagnosis.Issues.Count.ToString());
 

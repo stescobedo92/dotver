@@ -14,6 +14,17 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
         AllowTrailingCommas = true
     };
 
+    // Reading a pin stays as lenient as the .NET host. Rewriting a file is
+    // different: a repeated property name makes the mutable JSON tree throw an
+    // ArgumentException that carries the name verbatim (control characters
+    // included), and writing back would silently pick one of the duplicates.
+    private static readonly JsonDocumentOptions RewriteOptions = new()
+    {
+        CommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+        AllowDuplicateProperties = false
+    };
+
     private static readonly JsonSerializerOptions WriteOptions = new() { WriteIndented = true };
 
     private const long MaxGlobalJsonBytes = 1024 * 1024;
@@ -492,11 +503,13 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
         JsonNode? node;
         try
         {
-            node = JsonNode.Parse(StripUtf8Bom(bytes).Span, documentOptions: DocumentOptions);
+            node = JsonNode.Parse(StripUtf8Bom(bytes).Span, documentOptions: RewriteOptions);
         }
         catch (JsonException exception)
         {
-            throw new InvalidOperationException($"'{path}' is not valid JSON; refusing to overwrite it. {exception.Message}", exception);
+            throw new InvalidOperationException(
+                $"'{TerminalText.Sanitize(path)}' is not valid JSON or repeats a property name; refusing to overwrite it. {TerminalText.Sanitize(exception.Message)}",
+                exception);
         }
 
         return node as JsonObject

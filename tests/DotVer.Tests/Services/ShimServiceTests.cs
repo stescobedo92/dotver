@@ -92,6 +92,55 @@ public sealed class ShimServiceTests
     }
 
     [Fact]
+    public async Task WindowsPowerShellFiles_UseSingleQuotedLiterals_SoNothingInAPathIsEvaluated()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var home = Path.Combine(sandbox.Root, "home");
+        Directory.CreateDirectory(home);
+        var variables = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["DOTVER_HOME"] = Path.Combine(sandbox.Root, ".dotver"),
+            ["PATH"] = string.Empty
+        };
+        // $() is live inside double quotes, and U+201D closes a double-quoted
+        // PowerShell string just like an ASCII quote does.
+        var process = Path.Combine(sandbox.Root, "ev$(calc)\u201Dil", "dotver.exe");
+        var environment = new TestEnvironmentContext(home, sandbox.Root, process, variables, TestPlatform.Windows);
+        var paths = DotVerPaths.From(environment);
+
+        await new ShimService(paths, environment).InstallAsync(CancellationToken.None);
+
+        var shim = File.ReadAllText(Path.Combine(paths.Shims, "dotver.ps1"));
+        var env = File.ReadAllText(Path.Combine(paths.Env, "dotver.ps1"));
+        Assert.Contains("& '" + process + "'", shim, StringComparison.Ordinal);
+        Assert.Contains("& '" + process + "' intercept --", env, StringComparison.Ordinal);
+        Assert.Contains("$env:PATH = '" + paths.Shims + ";' + $env:PATH", env, StringComparison.Ordinal);
+        Assert.DoesNotContain('"', shim);
+        Assert.DoesNotContain('"', env);
+    }
+
+    [Theory]
+    [InlineData(ShellKind.PowerShell)]
+    [InlineData(ShellKind.Bash)]
+    [InlineData(ShellKind.Fish)]
+    public void RenderEnvSnippet_QuotesThePathAsALiteral(ShellKind shell)
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        environment.SetUserEnvironmentVariable("DOTVER_HOME", Path.Combine(sandbox.Root, "ho$(touch pwned)me", ".dotver"));
+        var paths = DotVerPaths.From(environment);
+
+        var snippet = new ShimService(paths, environment).RenderEnvSnippet(shell);
+
+        // The snippet goes into a shell profile: inside double quotes $(...)
+        // would run at every shell start.
+        Assert.DoesNotContain('"', snippet);
+        // fish escapes a backslash inside single quotes; on a Unix path there is none.
+        var expected = shell == ShellKind.Fish ? paths.Env.Replace("\\", "\\\\", StringComparison.Ordinal) : paths.Env;
+        Assert.Contains("'" + expected, snippet, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task WindowsCmdEnvSnippet_QuotesTheWholeAssignment()
     {
         using var sandbox = new TestSandbox(TestPlatform.Windows);

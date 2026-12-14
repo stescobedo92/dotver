@@ -26,17 +26,17 @@ public static class EnvScript
         return shell switch
         {
             ShellKind.PowerShell =>
-                $"$env:DOTNET_ROOT = {PowerShellSingleQuoted(root)}{Environment.NewLine}" +
-                $"$env:DOTVER_VERSION = {PowerShellSingleQuoted(version)}{Environment.NewLine}" +
-                $"$env:PATH = {PowerShellSingleQuoted(root + ";")} + $env:PATH{Environment.NewLine}",
+                $"$env:DOTNET_ROOT = {ShellQuoting.PowerShellSingleQuoted(root)}{Environment.NewLine}" +
+                $"$env:DOTVER_VERSION = {ShellQuoting.PowerShellSingleQuoted(version)}{Environment.NewLine}" +
+                $"$env:PATH = {ShellQuoting.PowerShellSingleQuoted(root + ";")} + $env:PATH{Environment.NewLine}",
             ShellKind.Bash or ShellKind.Zsh =>
-                $"export DOTNET_ROOT={PosixSingleQuoted(root)}{Environment.NewLine}" +
-                $"export DOTVER_VERSION={PosixSingleQuoted(version)}{Environment.NewLine}" +
-                $"export PATH={PosixSingleQuoted(root + ":")}\"$PATH\"{Environment.NewLine}",
+                $"export DOTNET_ROOT={ShellQuoting.PosixSingleQuoted(root)}{Environment.NewLine}" +
+                $"export DOTVER_VERSION={ShellQuoting.PosixSingleQuoted(version)}{Environment.NewLine}" +
+                $"export PATH={ShellQuoting.PosixSingleQuoted(root + ":")}\"$PATH\"{Environment.NewLine}",
             ShellKind.Fish =>
-                $"set -gx DOTNET_ROOT {FishSingleQuoted(root)}{Environment.NewLine}" +
-                $"set -gx DOTVER_VERSION {FishSingleQuoted(version)}{Environment.NewLine}" +
-                $"set -gx PATH {FishSingleQuoted(root)} $PATH{Environment.NewLine}",
+                $"set -gx DOTNET_ROOT {ShellQuoting.FishSingleQuoted(root)}{Environment.NewLine}" +
+                $"set -gx DOTVER_VERSION {ShellQuoting.FishSingleQuoted(version)}{Environment.NewLine}" +
+                $"set -gx PATH {ShellQuoting.FishSingleQuoted(root)} $PATH{Environment.NewLine}",
             ShellKind.Cmd =>
                 $"set \"DOTNET_ROOT={CmdBatchValue(root)}\"{Environment.NewLine}" +
                 $"set \"DOTVER_VERSION={CmdBatchValue(version)}\"{Environment.NewLine}" +
@@ -63,17 +63,6 @@ public static class EnvScript
             _ => ShellKind.Bash
         };
     }
-
-    private static string PowerShellSingleQuoted(string value) =>
-        "'" + value.Replace("'", "''", StringComparison.Ordinal) + "'";
-
-    private static string PosixSingleQuoted(string value) =>
-        "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
-
-    private static string FishSingleQuoted(string value) =>
-        "'" + value
-            .Replace("\\", "\\\\", StringComparison.Ordinal)
-            .Replace("'", "\\'", StringComparison.Ordinal) + "'";
 
     // Batch-file values: % must be doubled or cmd expands it before set runs.
     private static string CmdBatchValue(string value) =>

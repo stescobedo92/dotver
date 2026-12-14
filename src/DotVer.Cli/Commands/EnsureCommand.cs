@@ -69,11 +69,11 @@ internal sealed class EnsureCommand : AsyncCommandBase<EnsureSettings>
         var table = new Table().Border(TableBorder.Rounded);
         table.AddColumn("Step");
         table.AddColumn("Value");
-        table.AddRow(new Text("global.json"), new Text(outcome.Request.FilePath ?? "(unknown)"));
+        table.AddRow(new Text("global.json"), new Text(TerminalText.Sanitize(outcome.Request.FilePath ?? "(unknown)")));
         table.AddRow(new Text("Requested"), new Text(outcome.Request.Version.Raw));
         table.AddRow(new Text("Resolved"), new Text(outcome.Installation.Version.Raw));
         table.AddRow(new Text("Status"), new Text(outcome.InstalledNow ? "Installed now" : "Already installed"));
-        table.AddRow(new Text("Host root"), new Text(outcome.Installation.HostRoot));
+        table.AddRow(new Text("Host root"), new Text(TerminalText.Sanitize(outcome.Installation.HostRoot)));
         Console.Write(table);
 
         if (!string.IsNullOrWhiteSpace(outcome.Installation.Version.Suffix))

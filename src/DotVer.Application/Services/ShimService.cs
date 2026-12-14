@@ -44,7 +44,8 @@ public sealed class ShimService : IShimService
 
             files.Add(WriteFile("dotver.ps1", $"{launcher.PowerShellInvoke} @args{Environment.NewLine}"));
 
-            var psEnv = $"$env:PATH = \"{EscapePowerShellDoubleQuoted(_paths.Shims)};$env:PATH\"{Environment.NewLine}" +
+            // Single-quoted literals: nothing in a path is ever expanded.
+            var psEnv = $"$env:PATH = {ShellQuoting.PowerShellSingleQuoted(_paths.Shims + ";")} + $env:PATH{Environment.NewLine}" +
                         $"function global:dotnet {{ {launcher.PowerShellInterceptInvoke} @args }}{Environment.NewLine}";
 
             files.Add(WriteEnvFile("dotver.ps1", psEnv));
@@ -65,10 +66,12 @@ public sealed class ShimService : IShimService
     public string RenderEnvSnippet(ShellKind shellKind) =>
         shellKind switch
         {
-            ShellKind.PowerShell => $". \"{Path.Combine(_paths.Env, "dotver.ps1")}\"",
+            // These lines go into shell profiles: the path is a literal, never
+            // a double-quoted string in which $(...) or a backtick would run.
+            ShellKind.PowerShell => ". " + ShellQuoting.PowerShellSingleQuoted(Path.Combine(_paths.Env, "dotver.ps1")),
             ShellKind.Cmd => $"call \"{Path.Combine(_paths.Env, "dotver.cmd")}\"",
-            ShellKind.Fish => $"source \"{Path.Combine(_paths.Env, "dotver.fish")}\"",
-            _ => $"source \"{Path.Combine(_paths.Env, "dotver.sh")}\""
+            ShellKind.Fish => "source " + ShellQuoting.FishSingleQuoted(Path.Combine(_paths.Env, "dotver.fish")),
+            _ => "source " + ShellQuoting.PosixSingleQuoted(Path.Combine(_paths.Env, "dotver.sh"))
         };
 
     private string? TryInstallNativeShim()
@@ -200,23 +203,23 @@ public sealed class ShimService : IShimService
         // character that could break out of the quoted string in each shell.
         var shellProcess = _environment.IsWindows ? EscapeCmdBatchValue(processPath) : EscapeBashDoubleQuoted(processPath);
         var shellEntry = _environment.IsWindows ? EscapeCmdBatchValue(entryAssemblyPath) : EscapeBashDoubleQuoted(entryAssemblyPath);
-        var psProcess = EscapePowerShellDoubleQuoted(processPath);
-        var psEntry = EscapePowerShellDoubleQuoted(entryAssemblyPath);
+        var psProcess = ShellQuoting.PowerShellSingleQuoted(processPath);
+        var psEntry = ShellQuoting.PowerShellSingleQuoted(entryAssemblyPath);
 
         if (runsAsManagedDll)
         {
             return new ShimLauncher(
                 $"\"{shellProcess}\" \"{shellEntry}\" ",
-                $"& \"{psProcess}\" \"{psEntry}\"",
+                $"& {psProcess} {psEntry}",
                 $"\"{shellProcess}\" \"{shellEntry}\" intercept -- ",
-                $"& \"{psProcess}\" \"{psEntry}\" intercept --");
+                $"& {psProcess} {psEntry} intercept --");
         }
 
         return new ShimLauncher(
             $"\"{shellProcess}\" ",
-            $"& \"{psProcess}\"",
+            $"& {psProcess}",
             $"\"{shellProcess}\" intercept -- ",
-            $"& \"{psProcess}\" intercept --");
+            $"& {psProcess} intercept --");
     }
 
     private static string EscapeBashDoubleQuoted(string value) =>
@@ -225,12 +228,6 @@ public sealed class ShimService : IShimService
             .Replace("\"", "\\\"", StringComparison.Ordinal)
             .Replace("$", "\\$", StringComparison.Ordinal)
             .Replace("`", "\\`", StringComparison.Ordinal);
-
-    private static string EscapePowerShellDoubleQuoted(string value) =>
-        value
-            .Replace("`", "``", StringComparison.Ordinal)
-            .Replace("\"", "`\"", StringComparison.Ordinal)
-            .Replace("$", "`$", StringComparison.Ordinal);
 
     private static string EscapeCmdBatchValue(string value) =>
         value
