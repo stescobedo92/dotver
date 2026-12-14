@@ -353,15 +353,21 @@ public sealed class SdkDownloadService : ISdkDownloadService
         }
 
         var destination = Path.Combine(directory, archive.FileName);
-        if (File.Exists(destination) &&
+
+        // The output directory may have been prepared by someone else (a cloned
+        // repository can ship ./dotnet-sdk-archives): a link at the final name is
+        // never trusted as "already downloaded", it is replaced by the rename below.
+        if (new FileInfo(destination) is { Exists: true, LinkTarget: null } &&
             string.Equals(await ComputeSha512Async(destination, cancellationToken).ConfigureAwait(false), archive.Sha512, StringComparison.Ordinal))
         {
             WriteSidecar(destination, archive);
             return new SdkArchiveDownload(archive, destination, new FileInfo(destination).Length, SkippedExisting: true);
         }
 
-        // Stream into a sibling .part file so the final name only ever holds a verified archive.
-        var partial = destination + ".part";
+        // Stream into a sibling file with an unpredictable name (created with
+        // CreateNew by the transport) so nothing planted at a guessable path is
+        // ever written through, and the final name only ever holds a verified archive.
+        var partial = Path.Combine(directory, $".{archive.FileName}.{Guid.NewGuid():N}.part");
         long bytes;
         try
         {
@@ -392,8 +398,10 @@ public sealed class SdkDownloadService : ISdkDownloadService
 
     // <archive>.sha512 in the `sha512sum -c` layout, next to the archive, so the
     // digest travels with the file and `dotver install --from` can be scripted.
+    // Written through a fresh temp file and a rename: a link planted at the
+    // sidecar name is replaced, never followed.
     private static void WriteSidecar(string destination, SdkArchive archive) =>
-        File.WriteAllText(destination + ".sha512", archive.Sha512 + "  " + archive.FileName + "\n");
+        GlobalJsonService.WriteAtomically(destination + ".sha512", archive.Sha512 + "  " + archive.FileName + "\n");
 
     private static async Task<string> ComputeSha512Async(string path, CancellationToken cancellationToken)
     {

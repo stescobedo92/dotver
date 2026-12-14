@@ -226,6 +226,31 @@ public sealed class GlobalJsonServiceTests
         Assert.Equal(content, File.ReadAllText(target));
     }
 
+    // O_NOFOLLOW is not one number on Linux: arm, arm64 and ppc64le define
+    // their own O_* block (0x8000), everything else uses the generic 0x20000.
+    // A wrong constant is silently accepted by open() and follows the link.
+    [Theory]
+    [InlineData(System.Runtime.InteropServices.Architecture.X64, 0x20000)]
+    [InlineData(System.Runtime.InteropServices.Architecture.X86, 0x20000)]
+    [InlineData(System.Runtime.InteropServices.Architecture.S390x, 0x20000)]
+    [InlineData(System.Runtime.InteropServices.Architecture.RiscV64, 0x20000)]
+    [InlineData(System.Runtime.InteropServices.Architecture.LoongArch64, 0x20000)]
+    [InlineData(System.Runtime.InteropServices.Architecture.Arm64, 0x8000)]
+    [InlineData(System.Runtime.InteropServices.Architecture.Arm, 0x8000)]
+    [InlineData(System.Runtime.InteropServices.Architecture.Armv6, 0x8000)]
+    [InlineData(System.Runtime.InteropServices.Architecture.Ppc64le, 0x8000)]
+    public void LinuxNoFollowFlag_MatchesTheKernelAbiOfEachArchitecture(System.Runtime.InteropServices.Architecture architecture, int expected)
+    {
+        Assert.Equal(expected, GlobalJsonService.LinuxNoFollowFlag(architecture));
+    }
+
+    [Fact]
+    public void LinuxNoFollowFlag_IsUnknownForAnArchitectureWhoseAbiWasNotVerified()
+    {
+        // Unknown ABI: the caller must fail closed instead of guessing a bit.
+        Assert.Null(GlobalJsonService.LinuxNoFollowFlag(System.Runtime.InteropServices.Architecture.Wasm));
+    }
+
     [Fact]
     public void WritePin_OnUtf8BomPrefixedFile_PreservesExistingProperties()
     {

@@ -58,6 +58,14 @@ public sealed class InventoryService : IInventoryService
         {
             foreach (var dir in Directory.EnumerateDirectories(_paths.ManagedInstalls))
             {
+                // Dot-prefixed entries are dotver's own work areas (.staging-*
+                // of an archive install): a half-extracted or abandoned tree
+                // there must never become a selectable SDK.
+                if (Path.GetFileName(dir).StartsWith('.'))
+                {
+                    continue;
+                }
+
                 RegisterRoot(dir, SdkOriginKind.ManagedInstall, "dotver-managed", isManaged: true);
             }
         }

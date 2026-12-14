@@ -98,8 +98,25 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
     }
 
     // Shared with other services that edit files inside a (possibly untrusted) repository.
-    internal static FileStream? OpenRegularFile(string path) =>
-        OperatingSystem.IsWindows() ? OpenRegularFileWindows(path) : OpenRegularFileUnix(path);
+    internal static FileStream? OpenRegularFile(string path)
+    {
+        // First line of defence, independent of any per-ABI constant: lstat the
+        // path and refuse a link outright. The no-follow open below then closes
+        // the window between this check and the open itself.
+        try
+        {
+            if (new FileInfo(path).LinkTarget is not null)
+            {
+                return null;
+            }
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+
+        return OperatingSystem.IsWindows() ? OpenRegularFileWindows(path) : OpenRegularFileUnix(path);
+    }
 
     private static FileStream? OpenRegularFileWindows(string path)
     {
@@ -135,10 +152,23 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
             return null;
         }
 
-        // O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC (values differ per platform).
-        var flags = OperatingSystem.IsMacOS()
-            ? 0x0100 | 0x0004 | 0x1000000
-            : 0x20000 | 0x0800 | 0x80000;
+        // O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC. O_NOFOLLOW differs per
+        // OS and, on Linux, per architecture; O_NONBLOCK/O_CLOEXEC are the same
+        // on every Linux ABI listed in LinuxNoFollowFlag.
+        int flags;
+        if (OperatingSystem.IsMacOS())
+        {
+            flags = 0x0100 | 0x0004 | 0x1000000;
+        }
+        else if (LinuxNoFollowFlag(RuntimeInformation.ProcessArchitecture) is { } noFollow)
+        {
+            flags = noFollow | 0x0800 | 0x80000;
+        }
+        else
+        {
+            // Unverified ABI: fail closed rather than open with a guessed bit.
+            return null;
+        }
 
         var fd = UnixOpen(path, flags);
         if (fd < 0)
@@ -173,6 +203,22 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
             throw;
         }
     }
+
+    /// <summary>
+    /// O_NOFOLLOW for the Linux ABI of <paramref name="architecture"/>, or null
+    /// when that ABI was never verified. The value is NOT portable: arm, arm64
+    /// and powerpc define their own O_* block, and a wrong bit is accepted by
+    /// open() without error while the link is silently followed (0x20000 is
+    /// O_LARGEFILE on arm64).
+    /// </summary>
+    public static int? LinuxNoFollowFlag(Architecture architecture) => architecture switch
+    {
+        // include/uapi/asm-generic/fcntl.h
+        Architecture.X64 or Architecture.X86 or Architecture.S390x or Architecture.RiscV64 or Architecture.LoongArch64 => 0x20000,
+        // arch/{arm,arm64,powerpc}/include/uapi/asm/fcntl.h
+        Architecture.Arm or Architecture.Armv6 or Architecture.Arm64 or Architecture.Ppc64le => 0x8000,
+        _ => null
+    };
 
     private static bool IsRegularFileDescriptor(int fd)
     {
@@ -461,6 +507,15 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
     {
         var directory = Path.GetDirectoryName(target)!;
         var temp = Path.Combine(directory, $".{Path.GetFileName(target)}.{Guid.NewGuid():N}.tmp");
+
+        // A rewrite must not widen permissions: a 0600 settings file stays 0600
+        // instead of falling back to the umask default of the new temp file.
+        UnixFileMode? mode = null;
+        if (!OperatingSystem.IsWindows() && new FileInfo(target) is { Exists: true, LinkTarget: null })
+        {
+            mode = File.GetUnixFileMode(target);
+        }
+
         try
         {
             // CreateNew: never write through a pre-planted file/symlink at the temp path.
@@ -468,6 +523,11 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
             using (var writer = new StreamWriter(stream))
             {
                 writer.Write(content);
+            }
+
+            if (mode is not null && !OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(temp, mode.Value);
             }
 
             // Move replaces the target itself (a symlink at target is replaced, not followed).

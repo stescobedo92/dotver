@@ -40,6 +40,24 @@ public sealed class InventoryServiceTests
     }
 
     [Fact]
+    public async Task Scan_IgnoresDotPrefixedWorkDirectoriesUnderTheManagedRoot()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        // What an interrupted `install --from` leaves behind: a complete-looking
+        // SDK layout inside its staging directory.
+        var staging = Path.Combine(paths.ManagedInstalls, ".staging-0123456789abcdef");
+        Directory.CreateDirectory(Path.Combine(staging, "sdk", "9.0.100"));
+        File.WriteAllText(Path.Combine(staging, "dotnet"), string.Empty);
+        var inventory = new InventoryService(paths, environment, new InMemoryConfigStore(DotVerConfig.Empty));
+
+        var installations = await inventory.ScanAsync(forceRefresh: true, CancellationToken.None);
+
+        Assert.DoesNotContain(installations, sdk => sdk.Version.Raw == "9.0.100");
+    }
+
+    [Fact]
     public async Task Scan_StillHonorsAbsoluteRegisteredRoots()
     {
         using var sandbox = new TestSandbox(TestPlatform.Linux);

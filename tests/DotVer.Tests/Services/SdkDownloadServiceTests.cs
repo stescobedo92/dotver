@@ -179,6 +179,39 @@ public sealed class SdkDownloadServiceTests
     }
 
     [Fact]
+    public async Task Download_NeverWritesThroughLinksPlantedAtThePartialAndSidecarNames()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var downloads = new Dictionary<string, byte[]>(StringComparer.Ordinal) { [LinuxTarUrl] = LinuxBytes };
+        var (service, _, _) = Create(sandbox, ReleasesJson(Sha512(WinBytes), Sha512(LinuxBytes)), downloads);
+        // A cloned repository can ship the default output directory with links
+        // at the two names the download used to write to.
+        var output = sandbox.CreateDirectory("dotnet-sdk-archives");
+        var victims = sandbox.CreateDirectory("victim-home");
+        var partVictim = Path.Combine(victims, "bashrc");
+        var sidecarVictim = Path.Combine(victims, "authorized_keys");
+        File.WriteAllText(partVictim, "keep me");
+        File.WriteAllText(sidecarVictim, "keep me too");
+        var archive = Path.Combine(output, "dotnet-sdk-8.0.427-linux-x64.tar.gz");
+        if (!SymlinkSupport.TryCreateFile(archive + ".part", partVictim) ||
+            !SymlinkSupport.TryCreateFile(archive + ".sha512", sidecarVictim))
+        {
+            return; // symlink creation needs a privilege this runner lacks
+        }
+
+        var result = await service.DownloadAsync(["8.0"], ["linux-x64"], output, progress: null, CancellationToken.None);
+
+        Assert.Equal("keep me", File.ReadAllText(partVictim));
+        Assert.Equal("keep me too", File.ReadAllText(sidecarVictim));
+        var entry = Assert.Single(result.Entries);
+        Assert.True(entry.Downloaded);
+        Assert.Equal(LinuxBytes, File.ReadAllBytes(archive));
+        // The sidecar is a real file now, not the planted link.
+        Assert.Null(new FileInfo(archive + ".sha512").LinkTarget);
+        Assert.Equal(Sha512(LinuxBytes) + "  dotnet-sdk-8.0.427-linux-x64.tar.gz\n", File.ReadAllText(archive + ".sha512"));
+    }
+
+    [Fact]
     public async Task Download_RefusesAnArchiveWithoutAPublishedSha512()
     {
         using var sandbox = new TestSandbox(TestPlatform.Linux);

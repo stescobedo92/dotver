@@ -118,6 +118,81 @@ public sealed class ArchiveInstallTests
     }
 
     [Fact]
+    public async Task VerifyIntoPrivateCopy_HashesTheBytesItCopies_SoALaterSwapOfTheSourceCannotReachExtraction()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var source = Path.Combine(sandbox.CreateDirectory("share"), "sdk.tar.gz");
+        var original = System.Text.Encoding.UTF8.GetBytes("the archive whose digest the operator checked");
+        File.WriteAllBytes(source, original);
+        var copy = Path.Combine(sandbox.CreateDirectory("private"), "verified.tar.gz");
+
+        await InstallService.VerifyIntoPrivateCopyAsync(
+            source, copy, new ArchiveChecksum("sha256", Sha256(source)), CancellationToken.None);
+
+        // Whoever can write to the share swaps the archive right after the check.
+        File.WriteAllText(source, "trojaned archive");
+        Assert.Equal(original, File.ReadAllBytes(copy));
+    }
+
+    [Fact]
+    public async Task VerifyIntoPrivateCopy_WithAWrongDigest_LeavesNoCopyBehind()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var source = Path.Combine(sandbox.CreateDirectory("share"), "sdk.tar.gz");
+        File.WriteAllText(source, "content");
+        var copy = Path.Combine(sandbox.CreateDirectory("private"), "verified.tar.gz");
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => InstallService.VerifyIntoPrivateCopyAsync(
+            source, copy, new ArchiveChecksum("sha256", new string('0', 64)), CancellationToken.None));
+
+        Assert.Contains("Checksum mismatch", exception.Message, StringComparison.Ordinal);
+        Assert.False(File.Exists(copy));
+    }
+
+    [Fact]
+    public async Task InstallFromArchive_LeavesNoPrivateCopyOrStagingBehind()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var archive = CreateZip(sandbox, "dotnet-sdk-8.0.412-win-x64.zip", zip =>
+        {
+            AddText(zip, "dotnet.exe", "host");
+            AddText(zip, "sdk/8.0.412/dotnet.dll", "sdk");
+        });
+        var harness = new Harness(sandbox);
+
+        await harness.Service.InstallFromArchiveAsync(
+            "8.0.412", archive, new ArchiveChecksum("sha256", Sha256(archive)), options: null, CancellationToken.None);
+
+        Assert.Equal(["8.0.412"], Directory.EnumerateFileSystemEntries(harness.Paths.ManagedInstalls).Select(Path.GetFileName));
+        Assert.True(File.Exists(archive));
+    }
+
+    [Fact]
+    public async Task InstallFromArchive_DropsGroupAndOtherWriteBits()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return; // Unix permission bits only
+        }
+
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var worldWritable = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                            UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.OtherRead | UnixFileMode.OtherWrite;
+        var archive = CreateTarGz(sandbox, "dotnet-sdk-8.0.412-linux-x64.tar.gz", tar =>
+        {
+            tar.WriteEntry(RegularFile("dotnet", "host", worldWritable));
+            tar.WriteEntry(RegularFile("sdk/8.0.412/dotnet.dll", "sdk", worldWritable));
+        });
+        var harness = new Harness(sandbox);
+
+        await harness.Service.InstallFromArchiveAsync(
+            "8.0.412", archive, new ArchiveChecksum("sha512", Sha512(archive)), options: null, CancellationToken.None);
+
+        var mode = File.GetUnixFileMode(Path.Combine(harness.Paths.ManagedInstalls, "8.0.412", "sdk", "8.0.412", "dotnet.dll"));
+        Assert.Equal((UnixFileMode)0, mode & (UnixFileMode.GroupWrite | UnixFileMode.OtherWrite));
+    }
+
+    [Fact]
     public async Task InstallFromArchive_RequiresAnExactVersion()
     {
         using var sandbox = new TestSandbox(TestPlatform.Windows);

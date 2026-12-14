@@ -18,4 +18,18 @@ internal static class SymlinkSupport
             return false;
         }
     }
+
+    /// <summary>Directory counterpart of <see cref="TryCreateFile"/>.</summary>
+    public static bool TryCreateDirectory(string link, string target)
+    {
+        try
+        {
+            Directory.CreateSymbolicLink(link, target);
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
 }

@@ -43,6 +43,17 @@ public sealed class IdeSettingsService : IIdeSettingsService
         var vscodeDirectory = Path.Combine(directory, ".vscode");
         var target = Path.Combine(vscodeDirectory, "settings.json");
 
+        // `.vscode` comes from the (possibly cloned) project: a link or junction
+        // there would move both the read and the rewrite into whatever directory
+        // it names, e.g. the user's global editor settings.
+        var vscodeInfo = new DirectoryInfo(vscodeDirectory);
+        if (vscodeInfo.LinkTarget is not null ||
+            (vscodeInfo.Exists && (vscodeInfo.Attributes & FileAttributes.ReparsePoint) != 0))
+        {
+            throw new InvalidOperationException(
+                $"'{TerminalText.Sanitize(vscodeDirectory)}' is a symbolic link or junction; refusing to write settings through it.");
+        }
+
         var root = new JsonObject();
         var created = true;
         var commentsDropped = false;

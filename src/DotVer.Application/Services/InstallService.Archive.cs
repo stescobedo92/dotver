@@ -12,10 +12,12 @@ namespace DotVer.Application;
 /// </summary>
 public sealed partial class InstallService
 {
+    // rwxr-xr-x at most: setuid/setgid/sticky never survive extraction, and
+    // neither do group/other write bits (an SDK other users could rewrite).
     private const UnixFileMode PermissionBits =
         UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-        UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
-        UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+        UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+        UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
 
     public async Task<InstallOutcome> InstallFromArchiveAsync(
         string version,
@@ -41,16 +43,42 @@ public sealed partial class InstallService
             throw new InvalidOperationException($"Archive '{TerminalText.Sanitize(fullArchive)}' does not exist.");
         }
 
-        await VerifyChecksumAsync(fullArchive, checksum, cancellationToken).ConfigureAwait(false);
+        var extension = SupportedArchiveExtension(fullArchive);
+        Directory.CreateDirectory(_paths.ManagedInstalls);
 
+        // The digest must describe the bytes that get extracted, not the bytes
+        // that were at this path a moment earlier: the archive may live on a
+        // share or a removable drive someone else can write to. It is copied
+        // into dotver's own directory while it is hashed, and only that private
+        // copy is ever opened again.
+        var privateCopy = ResolveContainedRoot(_paths.ManagedInstalls, $".staging-{Guid.NewGuid():N}{extension}");
+        try
+        {
+            await VerifyIntoPrivateCopyAsync(fullArchive, privateCopy, checksum, cancellationToken).ConfigureAwait(false);
+            return await InstallVerifiedArchiveAsync(token, parsed!, fullArchive, privateCopy, checksum, architecture, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            DeleteFileQuietly(privateCopy);
+        }
+    }
+
+    private async Task<InstallOutcome> InstallVerifiedArchiveAsync(
+        string token,
+        SdkVersion parsed,
+        string fullArchive,
+        string privateCopy,
+        ArchiveChecksum checksum,
+        string architecture,
+        CancellationToken cancellationToken)
+    {
         var hostFileName = _environment.IsWindows ? "dotnet.exe" : "dotnet";
         var plan = new InstallPlan(
             token,
-            parsed!.Raw,
+            parsed.Raw,
             $"Installed from local archive {Path.GetFileName(fullArchive)} ({checksum.Algorithm.ToLowerInvariant()} verified).",
             null);
 
-        Directory.CreateDirectory(_paths.ManagedInstalls);
         var installRoot = ResolveManagedInstallRoot(ManagedLeaf(parsed.Raw, architecture));
         if (Directory.Exists(installRoot))
         {
@@ -67,7 +95,7 @@ public sealed partial class InstallService
         try
         {
             Directory.CreateDirectory(staging);
-            await ExtractArchiveAsync(fullArchive, staging, cancellationToken).ConfigureAwait(false);
+            await ExtractArchiveAsync(privateCopy, staging, cancellationToken).ConfigureAwait(false);
 
             if (!File.Exists(Path.Combine(staging, hostFileName)) || !Directory.Exists(Path.Combine(staging, "sdk", parsed.Raw)))
             {
@@ -98,22 +126,21 @@ public sealed partial class InstallService
         return new InstallOutcome(plan, installed, false);
     }
 
-    private async Task<SdkInstallation?> FindManagedAsync(string version, string architecture, CancellationToken cancellationToken)
+    /// <summary>
+    /// Copies <paramref name="sourcePath"/> into <paramref name="privateCopyPath"/>
+    /// while hashing exactly the bytes it writes, and keeps the copy only when
+    /// the digest matches. Hash-then-reopen would let whoever can write to the
+    /// source swap it between the check and the extraction.
+    /// </summary>
+    public static async Task VerifyIntoPrivateCopyAsync(string sourcePath, string privateCopyPath, ArchiveChecksum checksum, CancellationToken cancellationToken)
     {
-        var inventory = await _inventoryService.ScanAsync(forceRefresh: true, cancellationToken).ConfigureAwait(false);
-        return inventory.FirstOrDefault(sdk => sdk.IsManaged &&
-                                               string.Equals(sdk.Version.Raw, version, StringComparison.OrdinalIgnoreCase) &&
-                                               Architectures.MatchesHost(sdk.Architecture ?? _environment.RuntimeArchitecture, architecture));
-    }
-
-    private static async Task VerifyChecksumAsync(string path, ArchiveChecksum checksum, CancellationToken cancellationToken)
-    {
+        ArgumentNullException.ThrowIfNull(checksum);
         var algorithm = checksum.Algorithm.Trim().ToLowerInvariant();
         var expected = checksum.Hex.Trim().ToLowerInvariant();
-        var expectedLength = algorithm switch
+        var (hashName, expectedLength) = algorithm switch
         {
-            "sha256" => 64,
-            "sha512" => 128,
+            "sha256" => (HashAlgorithmName.SHA256, 64),
+            "sha512" => (HashAlgorithmName.SHA512, 128),
             _ => throw new InvalidOperationException("Supported checksum algorithms: sha256, sha512.")
         };
 
@@ -122,16 +149,87 @@ public sealed partial class InstallService
             throw new InvalidOperationException($"The {algorithm} value must be {expectedLength} hexadecimal characters.");
         }
 
-        await using var stream = File.OpenRead(path);
-        var actual = algorithm == "sha256"
-            ? await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false)
-            : await SHA512.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
-        var actualHex = Convert.ToHexStringLower(actual);
-        if (!string.Equals(actualHex, expected, StringComparison.Ordinal))
+        var copyOptions = new FileStreamOptions
         {
-            throw new InvalidOperationException(
-                $"Checksum mismatch for {Path.GetFileName(path)}: expected {algorithm} {expected}, got {actualHex}. Nothing was extracted.");
+            // CreateNew: the copy never lands on something that is already there.
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            BufferSize = 1 << 16,
+            Options = FileOptions.Asynchronous
+        };
+        if (!OperatingSystem.IsWindows())
+        {
+            copyOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         }
+
+        string actual;
+        try
+        {
+            using var hash = IncrementalHash.CreateHash(hashName);
+            await using (var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, useAsync: true))
+            await using (var copy = new FileStream(privateCopyPath, copyOptions))
+            {
+                var buffer = new byte[1 << 16];
+                int read;
+                while ((read = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+                {
+                    hash.AppendData(buffer, 0, read);
+                    await copy.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            actual = Convert.ToHexStringLower(hash.GetHashAndReset());
+        }
+        catch
+        {
+            DeleteFileQuietly(privateCopyPath);
+            throw;
+        }
+
+        if (!string.Equals(actual, expected, StringComparison.Ordinal))
+        {
+            DeleteFileQuietly(privateCopyPath);
+            throw new InvalidOperationException(
+                $"Checksum mismatch for {Path.GetFileName(sourcePath)}: expected {algorithm} {expected}, got {actual}. Nothing was extracted.");
+        }
+    }
+
+    private static string SupportedArchiveExtension(string archive)
+    {
+        var name = Path.GetFileName(archive);
+        foreach (var extension in new[] { ".zip", ".tar.gz", ".tgz" })
+        {
+            if (name.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
+            {
+                return extension;
+            }
+        }
+
+        throw new InvalidOperationException("Supported archive formats: .zip, .tar.gz, .tgz.");
+    }
+
+    private static void DeleteFileQuietly(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Best effort: a leftover private copy is never read again.
+        }
+    }
+
+    private async Task<SdkInstallation?> FindManagedAsync(string version, string architecture, CancellationToken cancellationToken)
+    {
+        var inventory = await _inventoryService.ScanAsync(forceRefresh: true, cancellationToken).ConfigureAwait(false);
+        return inventory.FirstOrDefault(sdk => sdk.IsManaged &&
+                                               string.Equals(sdk.Version.Raw, version, StringComparison.OrdinalIgnoreCase) &&
+                                               Architectures.MatchesHost(sdk.Architecture ?? _environment.RuntimeArchitecture, architecture));
     }
 
     private async Task ExtractArchiveAsync(string archive, string staging, CancellationToken cancellationToken)
@@ -180,7 +278,7 @@ public sealed partial class InstallService
 
             if (!OperatingSystem.IsWindows() && (unixMode & 0x1FF) != 0)
             {
-                File.SetUnixFileMode(destination, (UnixFileMode)(unixMode & 0x1FF));
+                File.SetUnixFileMode(destination, (UnixFileMode)(unixMode & 0x1FF) & PermissionBits);
             }
         }
     }

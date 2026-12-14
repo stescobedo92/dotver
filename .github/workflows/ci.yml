@@ -15,7 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        # ubuntu-24.04-arm: Linux arm64 has its own syscall constants (O_NOFOLLOW
+        # differs from x64), so the link-safety tests must run there too.
+        os: [windows-latest, ubuntu-latest, ubuntu-24.04-arm, macos-latest]
 
     runs-on: ${{ matrix.os }}
 

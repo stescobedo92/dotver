@@ -69,6 +69,49 @@ public sealed class IdeSettingsServiceTests
     }
 
     [Fact]
+    public void WriteVsCode_RefusesALinkedVsCodeDirectory()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var sdk = sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var project = sandbox.CreateDirectory("project");
+        // A repository can ship `.vscode` as a link to any directory of the victim.
+        var elsewhere = sandbox.CreateDirectory("user-settings");
+        const string original = """{"editor.fontSize":14}""";
+        File.WriteAllText(Path.Combine(elsewhere, "settings.json"), original);
+        if (!SymlinkSupport.TryCreateDirectory(Path.Combine(project, ".vscode"), elsewhere))
+        {
+            return; // symlink creation needs a privilege this runner lacks
+        }
+
+        var exception = Assert.Throws<InvalidOperationException>(() => new IdeSettingsService().WriteVsCode(project, sdk));
+
+        Assert.Contains("link", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(original, File.ReadAllText(Path.Combine(elsewhere, "settings.json")));
+        Assert.Empty(Directory.EnumerateFiles(elsewhere, "*.tmp"));
+    }
+
+    [Fact]
+    public void WriteVsCode_KeepsTheModeOfAnExistingSettingsFile()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return; // Unix permission bits only
+        }
+
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var sdk = sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var project = sandbox.CreateDirectory("project");
+        var vscode = Directory.CreateDirectory(Path.Combine(project, ".vscode")).FullName;
+        var settings = Path.Combine(vscode, "settings.json");
+        File.WriteAllText(settings, "{}");
+        File.SetUnixFileMode(settings, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+
+        new IdeSettingsService().WriteVsCode(project, sdk);
+
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(settings));
+    }
+
+    [Fact]
     public void WriteVsCode_RefusesSettingsThatAreNotAnObject()
     {
         using var sandbox = new TestSandbox(TestPlatform.Windows);

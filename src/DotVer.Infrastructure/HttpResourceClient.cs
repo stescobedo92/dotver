@@ -76,7 +76,10 @@ public sealed class HttpResourceClient : IHttpResourceClient
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(destinationPath))!);
         long total = 0;
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        await using var file = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16, useAsync: true);
+        // CreateNew: an existing entry at the destination (a planted link in a
+        // directory someone else prepared, included) is never opened for writing.
+        // Callers download into a fresh name and rename after verification.
+        await using var file = new FileStream(destinationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16, useAsync: true);
         var chunk = new byte[1 << 16];
         int read;
         while ((read = await stream.ReadAsync(chunk, cancellationToken).ConfigureAwait(false)) > 0)

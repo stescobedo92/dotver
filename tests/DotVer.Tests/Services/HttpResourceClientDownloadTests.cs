@@ -82,6 +82,23 @@ public sealed class HttpResourceClientDownloadTests
         Assert.Empty(handler.Requests);
     }
 
+    [Fact]
+    public async Task DownloadToFile_NeverWritesIntoAPathThatAlreadyExists()
+    {
+        using var sandbox = new TestSandbox();
+        var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([1, 2, 3]) });
+        var client = new HttpResourceClient(new HttpClient(handler));
+        // Whatever already sits at the destination (a planted link included)
+        // must never be opened for writing: callers pass a fresh name.
+        var destination = Path.Combine(sandbox.Root, "sdk.tar.gz.part");
+        File.WriteAllText(destination, "pre-existing");
+
+        await Assert.ThrowsAsync<IOException>(
+            () => client.DownloadToFileAsync(ArchiveUrl, destination, maxBytes: 1024, onProgress: null, CancellationToken.None));
+
+        Assert.Equal("pre-existing", File.ReadAllText(destination));
+    }
+
     private static HttpResponseMessage Redirect(string location)
     {
         var response = new HttpResponseMessage(HttpStatusCode.Found);
