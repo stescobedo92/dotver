@@ -5,32 +5,95 @@ namespace DotVer.Tests;
 public sealed class SystemEnvironmentContextTests
 {
     [Fact]
-    public void IsWritableByOthers_FollowsTheModeOfTheDirectoryAndItsAncestors()
+    public void IsWritableByOthers_OnUnix_FollowsModeOwnerAndLinks()
     {
         if (OperatingSystem.IsWindows())
         {
             return; // Unix permission bits only
         }
 
-        var root = Path.Combine(Path.GetTempPath(), "dotver-tests", Guid.NewGuid().ToString("N"));
-        var ownerOnly = Directory.CreateDirectory(Path.Combine(root, "private")).FullName;
-        var open = Directory.CreateDirectory(Path.Combine(root, "open")).FullName;
+        var context = new SystemEnvironmentContext();
+        var userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var shared = Path.Combine(Path.GetTempPath(), "dotver-tests", Guid.NewGuid().ToString("N"));
+        var privateBase = Path.Combine(userHome, ".dotver-test-" + Guid.NewGuid().ToString("N"));
+        var open = Directory.CreateDirectory(Path.Combine(shared, "open")).FullName;
+        Directory.CreateDirectory(privateBase);
         try
         {
-            File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            File.SetUnixFileMode(ownerOnly, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             File.SetUnixFileMode(open, (UnixFileMode)511); // rwxrwxrwx
-            var context = new SystemEnvironmentContext();
+            File.SetUnixFileMode(privateBase, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
-            // A world-writable ancestor is enough, even for a path that does not exist yet:
-            // whoever can write there can create the rest of it.
+            // A chain only its owner can write to.
+            Assert.False(context.IsWritableByOthers(Path.Combine(privateBase, "home")));
+
+            // A world-writable ancestor is enough, even for a path that does not exist
+            // yet: whoever can write there can create the rest of it.
             Assert.True(context.IsWritableByOthers(Path.Combine(open, "not-created-yet", "home")));
-            // A path whose whole chain only its owner can write to does not count.
-            Assert.False(context.IsWritableByOthers(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)));
+
+            // A link in a private directory that leads to a private-looking
+            // directory INSIDE a world-writable one: every component of the
+            // lexical path is owner-only, but whoever can write to `open` can
+            // replace `inner`, and with it what the link points at.
+            var inner = Directory.CreateDirectory(Path.Combine(open, "inner")).FullName;
+            File.SetUnixFileMode(inner, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            var link = Path.Combine(privateBase, "link");
+            Directory.CreateSymbolicLink(link, inner);
+            Assert.True(context.IsWritableByOthers(Path.Combine(link, "home")));
+
+            // Group-writable is only fine for the user's own private group (gid == uid).
+            var groupWritable = Directory.CreateDirectory(Path.Combine(privateBase, "group")).FullName;
+            File.SetUnixFileMode(groupWritable, (UnixFileMode)509); // rwxrwxr-x
+            // Absolute path: other tests replace the PATH of this process.
+            var privateGroup = Run("/usr/bin/id", "-u") == Run("/usr/bin/id", "-g");
+            Assert.Equal(!privateGroup, context.IsWritableByOthers(groupWritable));
         }
         finally
         {
-            Directory.Delete(root, recursive: true);
+            Directory.Delete(privateBase, recursive: true);
+            Directory.Delete(shared, recursive: true);
+        }
+
+        static string Run(string file, string argument)
+        {
+            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file, argument) { RedirectStandardOutput = true })!;
+            var output = process.StandardOutput.ReadToEnd().Trim();
+            process.WaitForExit();
+            return output;
+        }
+    }
+
+    [Fact]
+    public void IsWritableByOthers_OnWindows_ReadsTheAccessControlList()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return; // ACLs only
+        }
+
+        var context = new SystemEnvironmentContext();
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "dotver-tests", Guid.NewGuid().ToString("N")));
+        try
+        {
+            var open = root.CreateSubdirectory("open");
+            var security = open.GetAccessControl();
+            security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null),
+                System.Security.AccessControl.FileSystemRights.Modify,
+                System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+                System.Security.AccessControl.PropagationFlags.None,
+                System.Security.AccessControl.AccessControlType.Allow));
+            open.SetAccessControl(security);
+
+            // Every local user may modify this directory...
+            Assert.True(context.IsWritableByOthers(open.FullName));
+            // ...and whatever gets created in it inherits that.
+            Assert.True(context.IsWritableByOthers(Path.Combine(open.FullName, "not-created-yet")));
+            // The default home lives in the user profile, which only its owner can write to.
+            Assert.False(context.IsWritableByOthers(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotver")));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
         }
     }
 
