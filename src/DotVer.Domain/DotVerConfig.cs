@@ -16,4 +16,11 @@ public sealed record DotVerConfig(
 /// Corporate mirror for downloads. Both URLs are optional and must be plain
 /// https; their hosts are added to the download allow-list explicitly.
 /// </summary>
-public sealed record MirrorConfig(string? InstallScriptBaseUrl, string? ReleasesIndexUrl);
+/// <param name="InstallScriptBaseUrl">Directory that serves dotnet-install.ps1 (only used on Windows).</param>
+/// <param name="ReleasesIndexUrl">A mirrored releases-index.json.</param>
+/// <param name="TrustMetadata">
+/// False (default): archive hashes are taken from Microsoft's own release
+/// metadata and the mirror only serves bytes. True: the mirror's metadata is
+/// trusted as is, for networks that cannot reach Microsoft at all.
+/// </param>
+public sealed record MirrorConfig(string? InstallScriptBaseUrl, string? ReleasesIndexUrl, bool TrustMetadata = false);

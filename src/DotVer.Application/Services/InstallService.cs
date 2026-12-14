@@ -11,6 +11,7 @@ public sealed partial class InstallService : IInstallService
     private readonly IProcessRunner _processRunner;
     private readonly IInventoryService _inventoryService;
     private readonly IDownloadSources? _downloadSources;
+    private readonly IReleaseCatalog _catalog;
 
     public InstallService(
         DotVerPaths paths,
@@ -18,7 +19,8 @@ public sealed partial class InstallService : IInstallService
         IHttpResourceClient httpResourceClient,
         IProcessRunner processRunner,
         IInventoryService inventoryService,
-        IDownloadSources? downloadSources = null)
+        IDownloadSources? downloadSources = null,
+        IReleaseCatalog? catalog = null)
     {
         _paths = paths;
         _environment = environment;
@@ -26,6 +28,7 @@ public sealed partial class InstallService : IInstallService
         _processRunner = processRunner;
         _inventoryService = inventoryService;
         _downloadSources = downloadSources;
+        _catalog = catalog ?? new ReleaseCatalog(httpResourceClient, downloadSources);
     }
 
     private async Task<DownloadSources> ResolveSourcesAsync(CancellationToken cancellationToken) =>
@@ -71,19 +74,22 @@ public sealed partial class InstallService : IInstallService
 
         // Remote metadata is untrusted input for path construction and for
         // installer arguments: fail closed on BOTH the version and the channel.
-        if (!IsValidChannelName(selectedChannel.Channel))
+        if (!ReleaseCatalog.IsValidChannelName(selectedChannel.Channel))
         {
             throw new InvalidOperationException(
                 $"Release metadata returned an invalid channel name '{TerminalText.Sanitize(selectedChannel.Channel)}'.");
         }
 
-        if (!SdkVersion.TryParse(selectedChannel.LatestSdkVersion, out _))
+        if (!SdkVersion.TryParse(selectedChannel.LatestSdkVersion, out var latest))
         {
             throw new InvalidOperationException(
                 $"Release metadata for channel {selectedChannel.Channel} returned an invalid SDK version '{TerminalText.Sanitize(selectedChannel.LatestSdkVersion)}'.");
         }
 
-        return new InstallPlan(token, selectedChannel.LatestSdkVersion, $"Channel {selectedChannel.Channel} resolved to {selectedChannel.LatestSdkVersion}.", selectedChannel);
+        // The parsed value, never the metadata string it was parsed from:
+        // validation trims, so the raw string may still carry padding that
+        // would end up in a directory name and an installer argument.
+        return new InstallPlan(token, latest!.Raw, $"Channel {selectedChannel.Channel} resolved to {latest.Raw}.", selectedChannel);
     }
 
     public async Task<InstallOutcome> InstallAsync(string versionOrChannel, InstallOptions? options, CancellationToken cancellationToken)
@@ -248,83 +254,74 @@ public sealed partial class InstallService : IInstallService
             throw new InvalidOperationException($"Refusing to install into a symlinked directory: '{TerminalText.Sanitize(installRoot)}'.");
         }
 
+        if (!_environment.IsWindows)
+        {
+            // No remote script on Linux/macOS: dotnet-install.sh carries no
+            // signature dotver could check (Windows has Authenticode), and it
+            // downloads the payload without verifying it. The archive is fetched
+            // here instead and extracted only after its SHA-512 matches the
+            // release metadata.
+            await InstallFromReleaseArchiveAsync(version, channel, runtime, architecture, installRoot, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         Directory.CreateDirectory(_paths.Scripts);
         Directory.CreateDirectory(installRoot);
         var sources = await ResolveSourcesAsync(cancellationToken).ConfigureAwait(false);
 
-        if (_environment.IsWindows)
+        var scriptPath = Path.Combine(_paths.Scripts, "dotnet-install.ps1");
+        await _httpResourceClient.DownloadFileAsync(sources.PowerShellInstallScriptUrl, scriptPath, cancellationToken).ConfigureAwait(false);
+
+        // Never resolve pwsh through the current directory (may be an untrusted repo).
+        var powerShell = ExecutableLocator.FindOnPath(_environment, "pwsh.exe")
+            ?? throw new InvalidOperationException("Could not find pwsh.exe on PATH (the current directory is intentionally excluded).");
+
+        // TLS authenticates the CDN; Authenticode authenticates the publisher.
+        await VerifyAuthenticodeSignatureAsync(powerShell, scriptPath, cancellationToken).ConfigureAwait(false);
+
+        var args = new List<string> { "-NoProfile", "-File", scriptPath, "-InstallDir", installRoot, "-NoPath" };
+        if (version is not null)
         {
-            var scriptPath = Path.Combine(_paths.Scripts, "dotnet-install.ps1");
-            await _httpResourceClient.DownloadFileAsync(sources.PowerShellInstallScriptUrl, scriptPath, cancellationToken).ConfigureAwait(false);
-
-            // Never resolve pwsh through the current directory (may be an untrusted repo).
-            var powerShell = ExecutableLocator.FindOnPath(_environment, "pwsh.exe")
-                ?? throw new InvalidOperationException("Could not find pwsh.exe on PATH (the current directory is intentionally excluded).");
-
-            // TLS authenticates the CDN; Authenticode authenticates the publisher.
-            await VerifyAuthenticodeSignatureAsync(powerShell, scriptPath, cancellationToken).ConfigureAwait(false);
-
-            var args = new List<string> { "-NoProfile", "-File", scriptPath, "-InstallDir", installRoot, "-NoPath" };
-            if (version is not null)
-            {
-                args.AddRange(["-Version", version]);
-            }
-            else
-            {
-                args.AddRange(["-Channel", channel!]);
-            }
-
-            if (runtime is not null)
-            {
-                args.AddRange(["-Runtime", runtime]);
-            }
-
-            if (architecture is not null)
-            {
-                args.AddRange(["-Architecture", architecture]);
-            }
-
-            var result = await _processRunner.RunAsync(new ProcessSpec(powerShell, args), cancellationToken).ConfigureAwait(false);
-            if (result.ExitCode != 0)
-            {
-                throw new InvalidOperationException(result.StandardError);
-            }
+            args.AddRange(["-Version", version]);
         }
         else
         {
-            var scriptPath = Path.Combine(_paths.Scripts, "dotnet-install.sh");
-            await _httpResourceClient.DownloadFileAsync(sources.ShellInstallScriptUrl, scriptPath, cancellationToken).ConfigureAwait(false);
-            if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
-            {
-                File.SetUnixFileMode(scriptPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            }
-
-            var args = new List<string> { scriptPath, "--install-dir", installRoot, "--no-path" };
-            if (version is not null)
-            {
-                args.AddRange(["--version", version]);
-            }
-            else
-            {
-                args.AddRange(["--channel", channel!]);
-            }
-
-            if (runtime is not null)
-            {
-                args.AddRange(["--runtime", runtime]);
-            }
-
-            if (architecture is not null)
-            {
-                args.AddRange(["--architecture", architecture]);
-            }
-
-            var result = await _processRunner.RunAsync(new ProcessSpec("/bin/bash", args), cancellationToken).ConfigureAwait(false);
-            if (result.ExitCode != 0)
-            {
-                throw new InvalidOperationException(result.StandardError);
-            }
+            args.AddRange(["-Channel", channel!]);
         }
+
+        if (runtime is not null)
+        {
+            args.AddRange(["-Runtime", runtime]);
+        }
+
+        if (architecture is not null)
+        {
+            args.AddRange(["-Architecture", architecture]);
+        }
+
+        // The home directory, not the caller's: the current directory may be a
+        // cloned repository and the script resolves relative things against it.
+        var result = await _processRunner.RunAsync(
+            new ProcessSpec(powerShell, args, WorkingDirectory: _environment.HomeDirectory),
+            cancellationToken).ConfigureAwait(false);
+        if (result.ExitCode != 0)
+        {
+            throw new InvalidOperationException(DescribeScriptFailure(result.StandardError));
+        }
+    }
+
+    // The script's stderr is remote-influenced text on its way to the terminal:
+    // no control characters, and only the tail (where the reason is).
+    private static string DescribeScriptFailure(string standardError)
+    {
+        const int maxLength = 2000;
+        var text = TerminalText.Sanitize(standardError).Trim();
+        if (text.Length == 0)
+        {
+            return "The install script failed without an error message.";
+        }
+
+        return text.Length <= maxLength ? text : "[...] " + text[^maxLength..];
     }
 
     // Runs under -Command with the script path supplied through the environment,
@@ -341,6 +338,7 @@ public sealed partial class InstallService : IInstallService
         var spec = new ProcessSpec(
             powerShell,
             ["-NoProfile", "-NonInteractive", "-Command", AuthenticodeCheck],
+            WorkingDirectory: _environment.HomeDirectory,
             EnvironmentVariables: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { ["DOTVER_SCRIPT"] = scriptPath });
 
         var result = await _processRunner.RunAsync(spec, cancellationToken).ConfigureAwait(false);
@@ -420,70 +418,12 @@ public sealed partial class InstallService : IInstallService
         var sources = await ResolveSourcesAsync(cancellationToken).ConfigureAwait(false);
         var payload = await _httpResourceClient.GetStringAsync(sources.ReleasesIndexUrl, cancellationToken).ConfigureAwait(false);
 
-        // Remote metadata is untrusted input: a malformed document must fail
-        // with one clear error, and a malformed entry must be skipped.
-        JsonDocument document;
-        try
-        {
-            document = JsonDocument.Parse(payload);
-        }
-        catch (JsonException exception)
-        {
-            throw new InvalidOperationException("Release metadata is not valid JSON.", exception);
-        }
-
-        using (document)
-        {
-            var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object ||
-                !root.TryGetProperty("releases-index", out var index) ||
-                index.ValueKind != JsonValueKind.Array)
-            {
-                throw new InvalidOperationException("Release metadata is malformed: expected an object with a releases-index array.");
-            }
-
-            var channels = new List<ReleaseChannel>();
-            foreach (var node in index.EnumerateArray())
-            {
-                if (node.ValueKind != JsonValueKind.Object)
-                {
-                    continue;
-                }
-
-                var channel = ReadString(node, "channel-version");
-                var latestSdk = ReadString(node, "latest-sdk");
-                if (channel is null || latestSdk is null || !IsValidChannelName(channel))
-                {
-                    continue;
-                }
-
-                channels.Add(new ReleaseChannel(
-                    channel,
-                    TerminalText.Sanitize(latestSdk),
-                    TerminalText.Sanitize(ReadString(node, "support-phase") ?? "unknown"),
-                    TerminalText.Sanitize(ReadString(node, "release-type") ?? "unknown"),
-                    ReadString(node, "releases.json")));
-            }
-
-            return channels
-                .OrderByDescending(static channel => channel.Channel, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-        }
+        // Remote metadata is untrusted input: a malformed document fails with one
+        // clear error and a malformed entry is skipped.
+        return ReleaseCatalog.ParseIndex(payload);
     }
 
-    private static string? ReadString(JsonElement node, string name) =>
-        node.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
-            ? value.GetString()
-            : null;
-
     private string ResolveManagedInstallRoot(string leaf) => ResolveContainedRoot(_paths.ManagedInstalls, leaf);
-
-    private static bool IsValidChannelName(string? channel) =>
-        channel is not null &&
-        channel.Length is >= 3 and <= 16 &&
-        channel.Count(c => c == '.') == 1 &&
-        channel.All(static c => (c >= '0' && c <= '9') || c == '.') &&
-        !channel.StartsWith('.') && !channel.EndsWith('.');
 
     private string ResolveContainedRoot(string baseDirectory, string leaf)
     {

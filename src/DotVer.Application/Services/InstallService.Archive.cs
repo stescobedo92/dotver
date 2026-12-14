@@ -195,6 +195,147 @@ public sealed partial class InstallService
         }
     }
 
+    /// <summary>
+    /// Network install without a remote script: resolve the archive of this
+    /// platform in the channel's release metadata, download it into dotver's
+    /// cache, extract it only after its SHA-512 matches, and merge it into
+    /// <paramref name="installRoot"/>. Exactly one of version/channel is set;
+    /// a null runtime means the SDK.
+    /// </summary>
+    private async Task InstallFromReleaseArchiveAsync(
+        string? version,
+        string? channel,
+        string? runtime,
+        string? architecture,
+        string installRoot,
+        CancellationToken cancellationToken)
+    {
+        var host = HostPlatformResolver.Resolve(_environment);
+        var platform = architecture is null ? host : HostPlatformResolver.FromParts(host.Os, architecture);
+
+        var channelName = channel;
+        if (channelName is null)
+        {
+            var parsed = SdkVersion.Parse(version!);
+            channelName = $"{parsed.Major}.{parsed.Minor}";
+        }
+
+        var channels = await ListRemoteAsync(cancellationToken).ConfigureAwait(false);
+        var releaseChannel = channels.FirstOrDefault(candidate => string.Equals(candidate.Channel, channelName, StringComparison.OrdinalIgnoreCase))
+            ?? throw new InvalidOperationException($"Channel {channelName} is not in the releases index; run 'dotver list-remote' to see what is available.");
+        var catalog = await _catalog.LoadAsync(releaseChannel, cancellationToken).ConfigureAwait(false);
+
+        var product = runtime is null ? "SDK" : $"{runtime} runtime";
+        IReadOnlyList<SdkDownloadService.ArchiveFile> files;
+        string resolvedVersion;
+        if (runtime is null)
+        {
+            resolvedVersion = version!;
+            if (!catalog.Sdks.TryGetValue(resolvedVersion, out files!))
+            {
+                throw new InvalidOperationException(
+                    $"The {channelName} release metadata does not publish SDK {resolvedVersion}; run 'dotver list-remote' to see what is available.");
+            }
+        }
+        else
+        {
+            var releases = runtime == "aspnetcore" ? catalog.AspNetCoreRuntimes : catalog.DotnetRuntimes;
+            var release = version is null
+                ? releases.FirstOrDefault()
+                : releases.FirstOrDefault(candidate => string.Equals(candidate.Version, version, StringComparison.OrdinalIgnoreCase));
+            if (release is null)
+            {
+                throw new InvalidOperationException(
+                    $"The {channelName} release metadata does not publish the {product} {version ?? "(latest)"}.");
+            }
+
+            resolvedVersion = release.Version;
+            files = release.Files;
+        }
+
+        var file = ReleaseCatalog.Select(files, platform)
+            ?? throw new InvalidOperationException(
+                $"The {channelName} release metadata has no {platform.ArchiveExtension} archive of the {product} {resolvedVersion} for {platform.Rid}.");
+        if (file.Sha512 is null)
+        {
+            throw new InvalidOperationException(
+                $"{file.Name}: no SHA-512 that can be trusted is published for this archive; refusing to install it unverified.");
+        }
+
+        var downloads = Path.Combine(_paths.Cache, "archives");
+        Directory.CreateDirectory(downloads);
+        var archive = Path.Combine(downloads, $".{Guid.NewGuid():N}{platform.ArchiveExtension}");
+        var parent = Path.GetDirectoryName(installRoot)!;
+        Directory.CreateDirectory(parent);
+        var staging = Path.Combine(parent, $".staging-{Guid.NewGuid():N}");
+        try
+        {
+            await _httpResourceClient.DownloadToFileAsync(file.Url, archive, SdkDownloadService.MaxArchiveBytes, onProgress: null, cancellationToken).ConfigureAwait(false);
+            var actual = await SdkDownloadService.ComputeSha512Async(archive, cancellationToken).ConfigureAwait(false);
+            if (!string.Equals(actual, file.Sha512, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"Checksum mismatch for {file.Name}: expected sha512 {file.Sha512}, got {actual}. Nothing was installed.");
+            }
+
+            Directory.CreateDirectory(staging);
+            await ExtractArchiveAsync(archive, staging, cancellationToken).ConfigureAwait(false);
+
+            var hostFile = Path.Combine(staging, _environment.IsWindows ? "dotnet.exe" : "dotnet");
+            if (!File.Exists(hostFile))
+            {
+                throw new InvalidOperationException($"{file.Name} is not a .NET archive (no dotnet host at its root).");
+            }
+
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(hostFile, File.GetUnixFileMode(hostFile) | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
+            }
+
+            if (Directory.Exists(installRoot))
+            {
+                // A runtime root collects several versions over time, and a root
+                // left by an interrupted install is completed rather than refused.
+                MergeInto(staging, installRoot);
+            }
+            else
+            {
+                Directory.Move(staging, installRoot);
+            }
+        }
+        finally
+        {
+            DeleteFileQuietly(archive);
+            if (Directory.Exists(staging))
+            {
+                try
+                {
+                    Directory.Delete(staging, recursive: true);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    // Best effort: the inventory ignores dot-prefixed work areas.
+                }
+            }
+        }
+    }
+
+    // The staging tree was just extracted with link entries refused, so it
+    // holds regular files and directories only.
+    private static void MergeInto(string source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+        foreach (var directory in Directory.EnumerateDirectories(source))
+        {
+            MergeInto(directory, Path.Combine(destination, Path.GetFileName(directory)));
+        }
+
+        foreach (var file in Directory.EnumerateFiles(source))
+        {
+            File.Move(file, Path.Combine(destination, Path.GetFileName(file)), overwrite: true);
+        }
+    }
+
     private static string SupportedArchiveExtension(string archive)
     {
         var name = Path.GetFileName(archive);
@@ -264,11 +405,15 @@ public sealed partial class InstallService
 
             if (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\'))
             {
-                Directory.CreateDirectory(ResolveEntryPath(staging, entry.FullName));
+                if (ResolveEntryPath(staging, entry.FullName) is { } directory)
+                {
+                    Directory.CreateDirectory(directory);
+                }
+
                 continue;
             }
 
-            var destination = ResolveEntryPath(staging, entry.FullName);
+            var destination = ResolveEntryPath(staging, entry.FullName) ?? throw NotAFileName(entry.FullName);
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             using (var source = entry.Open())
             using (var target = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -294,14 +439,18 @@ public sealed partial class InstallService
             switch (entry.EntryType)
             {
                 case TarEntryType.Directory:
-                    Directory.CreateDirectory(ResolveEntryPath(staging, entry.Name));
+                    if (ResolveEntryPath(staging, entry.Name) is { } directory)
+                    {
+                        Directory.CreateDirectory(directory);
+                    }
+
                     break;
 
                 case TarEntryType.RegularFile:
                 case TarEntryType.V7RegularFile:
                 case TarEntryType.ContiguousFile:
                 {
-                    var destination = ResolveEntryPath(staging, entry.Name);
+                    var destination = ResolveEntryPath(staging, entry.Name) ?? throw NotAFileName(entry.Name);
                     Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
                     await using (var target = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     {
@@ -332,16 +481,31 @@ public sealed partial class InstallService
         }
     }
 
+    private static InvalidOperationException NotAFileName(string entryName) =>
+        new($"Refusing to extract '{TerminalText.Sanitize(entryName)}': it does not name a file inside the archive.");
+
     // Every entry must land strictly inside the staging directory: no rooted
-    // names, no '..' segments, no drive-relative tricks (zip slip).
-    private string ResolveEntryPath(string staging, string entryName)
+    // names, no '..' segments, no drive-relative tricks (zip slip). Returns
+    // null for an entry that names the archive root itself.
+    private string? ResolveEntryPath(string staging, string entryName)
     {
         var normalized = entryName.Replace('\\', '/');
-        var segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segments.Length == 0 || Path.IsPathRooted(normalized) || normalized.StartsWith('/') ||
-            segments.Any(static segment => segment == ".." || segment == "." || segment.Contains(':')))
+
+        // `.` goes nowhere: official tarballs start with a `./` entry and prefix
+        // every name with `./`. `..` is what escapes, and it stays refused.
+        var segments = normalized
+            .Split('/', StringSplitOptions.RemoveEmptyEntries)
+            .Where(static segment => segment != ".")
+            .ToArray();
+        if (Path.IsPathRooted(normalized) || normalized.StartsWith('/') ||
+            segments.Any(static segment => segment == ".." || segment.Contains(':')))
         {
             throw new InvalidOperationException($"Refusing to extract '{TerminalText.Sanitize(entryName)}': it escapes the install directory.");
+        }
+
+        if (segments.Length == 0)
+        {
+            return null;
         }
 
         var root = Path.GetFullPath(staging).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;

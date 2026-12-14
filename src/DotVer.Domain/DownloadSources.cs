@@ -6,8 +6,12 @@ public sealed record DownloadSources(
     string ShellInstallScriptUrl,
     string ReleasesIndexUrl,
     IReadOnlyList<string> ExtraAllowedHosts,
-    bool IsMirrored)
+    bool IsMirrored,
+    bool TrustMirrorMetadata = false)
 {
+    /// <summary>True when release metadata (versions, archive URLs, hashes) comes from a mirror.</summary>
+    public bool IsIndexMirrored => !string.Equals(ReleasesIndexUrl, OfficialReleasesIndexUrl, StringComparison.Ordinal);
+
     public const string OfficialPowerShellInstallScriptUrl = "https://dot.net/v1/dotnet-install.ps1";
     public const string OfficialShellInstallScriptUrl = "https://dot.net/v1/dotnet-install.sh";
     public const string OfficialReleasesIndexUrl = "https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json";

@@ -50,6 +50,9 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IToolSyncService, ToolSyncService>();
         services.AddSingleton<IHookRunner, HookRunner>();
         services.AddSingleton<IDownloadSources, ConfigDownloadSources>();
+        // One catalog for install and download: it is the place that decides
+        // whether a mirror's hashes may be trusted.
+        services.AddSingleton<IReleaseCatalog, ReleaseCatalog>();
         services.AddSingleton<IMirrorService, MirrorService>();
         services.AddSingleton<ISelfUpdateService, SelfUpdateService>();
         services.AddSingleton<ISelfUninstallService, SelfUninstallService>();

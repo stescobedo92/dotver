@@ -193,6 +193,49 @@ public sealed class ArchiveInstallTests
     }
 
     [Fact]
+    public async Task InstallFromArchive_AcceptsTheDotSlashLayoutOfOfficialTarballs()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        // Microsoft's tarballs start with a `./` directory entry and prefix every
+        // name with `./` (tar -C <dir> .). A `.` segment goes nowhere; `..` does.
+        var archive = CreateTarGz(sandbox, "dotnet-sdk-8.0.412-linux-x64.tar.gz", tar =>
+        {
+            tar.WriteEntry(new PaxTarEntry(TarEntryType.Directory, "./"));
+            tar.WriteEntry(RegularFile("./dotnet", "host", UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute));
+            tar.WriteEntry(new PaxTarEntry(TarEntryType.Directory, "./sdk/"));
+            tar.WriteEntry(new PaxTarEntry(TarEntryType.Directory, "./sdk/8.0.412/"));
+            tar.WriteEntry(RegularFile("./sdk/8.0.412/dotnet.dll", "sdk", UnixFileMode.UserRead | UnixFileMode.UserWrite));
+        });
+        var harness = new Harness(sandbox);
+
+        var outcome = await harness.Service.InstallFromArchiveAsync(
+            "8.0.412", archive, new ArchiveChecksum("sha512", Sha512(archive)), options: null, CancellationToken.None);
+
+        Assert.Equal("8.0.412", outcome.Installation.Version.Raw);
+        Assert.True(File.Exists(Path.Combine(harness.Paths.ManagedInstalls, "8.0.412", "dotnet")));
+        Assert.True(File.Exists(Path.Combine(harness.Paths.ManagedInstalls, "8.0.412", "sdk", "8.0.412", "dotnet.dll")));
+    }
+
+    [Fact]
+    public async Task InstallFromArchive_StillRejectsParentSegmentsBehindADotSlashPrefix()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var archive = CreateTarGz(sandbox, "evil.tar.gz", tar =>
+        {
+            tar.WriteEntry(RegularFile("./dotnet", "host", UnixFileMode.UserRead | UnixFileMode.UserExecute));
+            tar.WriteEntry(RegularFile("./sdk/8.0.412/dotnet.dll", "sdk", UnixFileMode.UserRead));
+            tar.WriteEntry(RegularFile("./../escaped.txt", "escaped", UnixFileMode.UserRead));
+        });
+        var harness = new Harness(sandbox);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => harness.Service.InstallFromArchiveAsync(
+            "8.0.412", archive, new ArchiveChecksum("sha256", Sha256(archive)), options: null, CancellationToken.None));
+
+        Assert.False(File.Exists(Path.Combine(harness.Paths.ManagedInstalls, "escaped.txt")));
+        Assert.False(Directory.Exists(Path.Combine(harness.Paths.ManagedInstalls, "8.0.412")));
+    }
+
+    [Fact]
     public async Task InstallFromArchive_RequiresAnExactVersion()
     {
         using var sandbox = new TestSandbox(TestPlatform.Windows);

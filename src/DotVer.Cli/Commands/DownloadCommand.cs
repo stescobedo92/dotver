@@ -84,6 +84,12 @@ internal sealed class DownloadCommand : AsyncCommandBase<DownloadSettings>
 
         Console.Write(table);
         Console.MarkupLine($"[grey]Output directory:[/] {Markup.Escape(TerminalText.Sanitize(result.OutputDirectory))}");
+        if (result.HashesFromMirror)
+        {
+            Console.MarkupLine(
+                "[yellow]Warning:[/] these SHA-512 values come from the configured mirror (mirror set --trust-metadata), not from Microsoft. " +
+                "They prove the transfer was intact, not where the archives come from.");
+        }
 
         // Each verified archive is ready for an offline install on any machine.
         foreach (var entry in result.Entries.Where(static entry => entry.Downloaded))

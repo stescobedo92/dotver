@@ -164,6 +164,7 @@ public static class JsonReports
             ["installScriptPowerShellUrl"] = sources.PowerShellInstallScriptUrl,
             ["installScriptShellUrl"] = sources.ShellInstallScriptUrl,
             ["releasesIndexUrl"] = sources.ReleasesIndexUrl,
+            ["trustMirrorMetadata"] = sources.TrustMirrorMetadata,
             ["extraAllowedHosts"] = hosts
         });
     }
@@ -289,6 +290,7 @@ public static class JsonReports
         {
             ["dryRun"] = dryRun,
             ["outputDirectory"] = result.OutputDirectory,
+            ["hashSource"] = result.HashesFromMirror ? "mirror" : "microsoft",
             ["allSucceeded"] = result.AllSucceeded,
             ["entries"] = items
         });

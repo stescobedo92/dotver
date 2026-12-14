@@ -35,7 +35,10 @@ public sealed record DownloadBatchEntry(
     public bool Downloaded => Download is not null && Error is null;
 }
 
-public sealed record DownloadBatchResult(string OutputDirectory, IReadOnlyList<DownloadBatchEntry> Entries)
+/// <param name="OutputDirectory">Where the archives are written.</param>
+/// <param name="Entries">One entry per requested (token, RID) pair.</param>
+/// <param name="HashesFromMirror">True when the SHA-512 values come from a mirror the user chose to trust, not from Microsoft.</param>
+public sealed record DownloadBatchResult(string OutputDirectory, IReadOnlyList<DownloadBatchEntry> Entries, bool HashesFromMirror = false)
 {
     public bool AllSucceeded => Entries.All(static entry => entry.Error is null);
 

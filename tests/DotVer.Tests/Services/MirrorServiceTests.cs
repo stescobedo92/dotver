@@ -38,6 +38,48 @@ public sealed class MirrorServiceTests
     }
 
     [Fact]
+    public async Task Set_TrustMetadata_IsAnExplicitChoiceThatReachesTheSources()
+    {
+        var config = new InMemoryConfigStore(DotVerConfig.Empty);
+        var service = new MirrorService(config);
+
+        await service.SetAsync(null, "https://mirror.corp.example/releases-index.json", CancellationToken.None);
+        var byDefault = await new ConfigDownloadSources(config).ResolveAsync(CancellationToken.None);
+        await service.SetAsync(null, null, trustMetadata: true, CancellationToken.None);
+        var trusted = await new ConfigDownloadSources(config).ResolveAsync(CancellationToken.None);
+        await service.SetAsync(null, null, trustMetadata: false, CancellationToken.None);
+        var revoked = await new ConfigDownloadSources(config).ResolveAsync(CancellationToken.None);
+
+        Assert.True(byDefault.IsIndexMirrored);
+        Assert.False(byDefault.TrustMirrorMetadata);
+        Assert.True(trusted.TrustMirrorMetadata);
+        Assert.Equal("https://mirror.corp.example/releases-index.json", trusted.ReleasesIndexUrl);
+        Assert.False(revoked.TrustMirrorMetadata);
+    }
+
+    [Fact]
+    public async Task Set_TrustMetadata_WithoutAMirroredIndex_IsRefused()
+    {
+        var config = new InMemoryConfigStore(DotVerConfig.Empty);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => new MirrorService(config).SetAsync(null, null, trustMetadata: true, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Set_RejectsAPortTheTransportWouldRefuseLater()
+    {
+        var config = new InMemoryConfigStore(DotVerConfig.Empty);
+
+        // The download transport only talks to the default https port, so a
+        // mirror saved with another port would fail on every later command.
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => new MirrorService(config).SetAsync("https://mirror.corp.example:8443/dotnet", null, CancellationToken.None));
+
+        Assert.Null((await config.LoadAsync(CancellationToken.None)).Mirror);
+    }
+
+    [Fact]
     public async Task Clear_RestoresTheOfficialSources()
     {
         var config = new InMemoryConfigStore(DotVerConfig.Empty);

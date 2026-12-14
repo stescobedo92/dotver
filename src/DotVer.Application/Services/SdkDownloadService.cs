@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using System.Text.Json;
 using DotVer.Domain;
 
 namespace DotVer.Application;
@@ -30,20 +29,23 @@ public sealed class SdkDownloadService : ISdkDownloadService
 {
     public const long MaxArchiveBytes = 2L * 1024 * 1024 * 1024;
 
-    private const int MaxReleases = 500;
-    private const int MaxSdksPerRelease = 32;
-    private const int MaxFilesPerSdk = 128;
     private const int MaxFileNameLength = 200;
 
     private readonly IInstallService _installService;
     private readonly IHttpResourceClient _httpResourceClient;
     private readonly IEnvironmentContext _environment;
+    private readonly IReleaseCatalog _catalog;
 
-    public SdkDownloadService(IInstallService installService, IHttpResourceClient httpResourceClient, IEnvironmentContext environment)
+    public SdkDownloadService(
+        IInstallService installService,
+        IHttpResourceClient httpResourceClient,
+        IEnvironmentContext environment,
+        IReleaseCatalog? catalog = null)
     {
         _installService = installService;
         _httpResourceClient = httpResourceClient;
         _environment = environment;
+        _catalog = catalog ?? new ReleaseCatalog(httpResourceClient);
     }
 
     public async Task<DownloadBatchResult> PlanAsync(IReadOnlyList<string> tokens, IReadOnlyList<string> rids, string outputDirectory, CancellationToken cancellationToken)
@@ -75,8 +77,9 @@ public sealed class SdkDownloadService : ISdkDownloadService
 
         var directory = ResolveOutputDirectory(outputDirectory);
         var channels = await _installService.ListRemoteAsync(cancellationToken).ConfigureAwait(false);
-        var channelFiles = new Dictionary<string, IReadOnlyDictionary<string, IReadOnlyList<ArchiveFile>>>(StringComparer.OrdinalIgnoreCase);
+        var catalogs = new Dictionary<string, ChannelCatalog>(StringComparer.OrdinalIgnoreCase);
         var entries = new List<DownloadBatchEntry>();
+        var hashesFromMirror = false;
 
         foreach (var token in requestedTokens)
         {
@@ -89,13 +92,15 @@ public sealed class SdkDownloadService : ISdkDownloadService
                 var plan = await _installService.ResolveInstallPlanAsync(token, cancellationToken).ConfigureAwait(false);
                 version = plan.ResolvedVersion;
                 channel = plan.Channel ?? FindChannel(channels, version);
-                if (!channelFiles.TryGetValue(channel.Channel, out var sdks))
+                if (!catalogs.TryGetValue(channel.Channel, out var catalog))
                 {
-                    sdks = await LoadChannelSdksAsync(channel, cancellationToken).ConfigureAwait(false);
-                    channelFiles[channel.Channel] = sdks;
+                    // The catalog decides which hashes can be trusted (see ReleaseCatalog).
+                    catalog = await _catalog.LoadAsync(channel, cancellationToken).ConfigureAwait(false);
+                    catalogs[channel.Channel] = catalog;
                 }
 
-                if (!sdks.TryGetValue(version, out files!))
+                hashesFromMirror |= catalog.HashesFromMirror;
+                if (!catalog.Sdks.TryGetValue(version, out files!))
                 {
                     throw new InvalidOperationException(
                         $"The {channel.Channel} release metadata does not publish SDK {version}; run 'dotver list-remote' to see what is available.");
@@ -125,7 +130,7 @@ public sealed class SdkDownloadService : ISdkDownloadService
             }
         }
 
-        return new DownloadBatchResult(directory, entries);
+        return new DownloadBatchResult(directory, entries, hashesFromMirror);
     }
 
     public async Task<DownloadBatchResult> DownloadAsync(
@@ -162,7 +167,7 @@ public sealed class SdkDownloadService : ISdkDownloadService
             }
         }
 
-        return new DownloadBatchResult(plan.OutputDirectory, entries);
+        return plan with { Entries = entries };
     }
 
     private string ResolveOutputDirectory(string outputDirectory)
@@ -187,123 +192,13 @@ public sealed class SdkDownloadService : ISdkDownloadService
             ?? throw new InvalidOperationException($"No release channel publishes SDK {version} (channel {name} is not in the releases index).");
     }
 
-    private async Task<IReadOnlyDictionary<string, IReadOnlyList<ArchiveFile>>> LoadChannelSdksAsync(ReleaseChannel channel, CancellationToken cancellationToken)
-    {
-        var url = channel.ReleasesJsonUrl
-            ?? throw new InvalidOperationException($"The releases index has no releases.json link for channel {channel.Channel}.");
-
-        // The transport only talks https to the allow-listed Microsoft hosts
-        // (or the configured mirror), so a poisoned index cannot redirect this.
-        var payload = await _httpResourceClient.GetStringAsync(url, cancellationToken).ConfigureAwait(false);
-        return ParseChannelSdks(payload, channel.Channel);
-    }
-
     /// <summary>Exact SDK version to its published files; remote metadata is untrusted and every field is re-validated.</summary>
-    public static IReadOnlyDictionary<string, IReadOnlyList<ArchiveFile>> ParseChannelSdks(string payload, string channel)
-    {
-        JsonDocument document;
-        try
-        {
-            document = JsonDocument.Parse(payload);
-        }
-        catch (JsonException exception)
-        {
-            throw new InvalidOperationException($"The releases.json of channel {channel} is not valid JSON.", exception);
-        }
-
-        var result = new Dictionary<string, IReadOnlyList<ArchiveFile>>(StringComparer.OrdinalIgnoreCase);
-        using (document)
-        {
-            if (document.RootElement.ValueKind != JsonValueKind.Object ||
-                !document.RootElement.TryGetProperty("releases", out var releases) ||
-                releases.ValueKind != JsonValueKind.Array)
-            {
-                throw new InvalidOperationException($"The releases.json of channel {channel} is malformed: expected an object with a releases array.");
-            }
-
-            var releaseCount = 0;
-            foreach (var release in releases.EnumerateArray())
-            {
-                if (++releaseCount > MaxReleases)
-                {
-                    break;
-                }
-
-                if (release.ValueKind != JsonValueKind.Object)
-                {
-                    continue;
-                }
-
-                var sdkCount = 0;
-                if (release.TryGetProperty("sdks", out var sdks) && sdks.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var sdk in sdks.EnumerateArray())
-                    {
-                        if (++sdkCount > MaxSdksPerRelease)
-                        {
-                            break;
-                        }
-
-                        AddSdk(result, sdk);
-                    }
-                }
-
-                // Older channels publish a singular `sdk` instead of `sdks`.
-                if (release.TryGetProperty("sdk", out var singleSdk))
-                {
-                    AddSdk(result, singleSdk);
-                }
-            }
-        }
-
-        return result;
-    }
-
-    private static void AddSdk(Dictionary<string, IReadOnlyList<ArchiveFile>> result, JsonElement sdk)
-    {
-        if (sdk.ValueKind != JsonValueKind.Object ||
-            !SdkVersion.TryParse(ReadString(sdk, "version"), out var version) ||
-            result.ContainsKey(version!.Raw) ||
-            !sdk.TryGetProperty("files", out var files) ||
-            files.ValueKind != JsonValueKind.Array)
-        {
-            return;
-        }
-
-        var archives = new List<ArchiveFile>();
-        foreach (var file in files.EnumerateArray())
-        {
-            if (archives.Count >= MaxFilesPerSdk)
-            {
-                break;
-            }
-
-            if (file.ValueKind != JsonValueKind.Object)
-            {
-                continue;
-            }
-
-            var name = ReadString(file, "name");
-            var rid = ReadString(file, "rid");
-            var url = ReadString(file, "url");
-            if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(rid) || string.IsNullOrWhiteSpace(url) ||
-                !Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
-                !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            archives.Add(new ArchiveFile(name.Trim(), rid.Trim(), uri.AbsoluteUri, NormalizeSha512(ReadString(file, "hash"))));
-        }
-
-        result[version.Raw] = archives;
-    }
+    public static IReadOnlyDictionary<string, IReadOnlyList<ArchiveFile>> ParseChannelSdks(string payload, string channel) =>
+        ReleaseCatalog.Parse(payload, channel).Sdks;
 
     private static SdkArchive? SelectArchive(IReadOnlyList<ArchiveFile> files, string version, HostPlatform platform)
     {
-        var file = files.FirstOrDefault(candidate =>
-            string.Equals(candidate.Rid, platform.Rid, StringComparison.OrdinalIgnoreCase) &&
-            candidate.Name.EndsWith(platform.ArchiveExtension, StringComparison.OrdinalIgnoreCase));
+        var file = ReleaseCatalog.Select(files, platform);
         if (file is null)
         {
             return null;
@@ -327,22 +222,6 @@ public sealed class SdkDownloadService : ISdkDownloadService
         !name.StartsWith('.') &&
         string.Equals(Path.GetFileName(name), name, StringComparison.Ordinal) &&
         name.All(static c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
-
-    private static string? NormalizeSha512(string? hash)
-    {
-        if (string.IsNullOrWhiteSpace(hash))
-        {
-            return null;
-        }
-
-        var value = hash.Trim().ToLowerInvariant();
-        return value.Length == 128 && value.All(static c => char.IsAsciiHexDigit(c)) ? value : null;
-    }
-
-    private static string? ReadString(JsonElement node, string name) =>
-        node.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
-            ? value.GetString()
-            : null;
 
     private async Task<SdkArchiveDownload> FetchAsync(SdkArchive archive, string directory, IProgress<DownloadProgress>? progress, CancellationToken cancellationToken)
     {
@@ -403,7 +282,7 @@ public sealed class SdkDownloadService : ISdkDownloadService
     private static void WriteSidecar(string destination, SdkArchive archive) =>
         GlobalJsonService.WriteAtomically(destination + ".sha512", archive.Sha512 + "  " + archive.FileName + "\n");
 
-    private static async Task<string> ComputeSha512Async(string path, CancellationToken cancellationToken)
+    internal static async Task<string> ComputeSha512Async(string path, CancellationToken cancellationToken)
     {
         await using var stream = File.OpenRead(path);
         return Convert.ToHexStringLower(await SHA512.HashDataAsync(stream, cancellationToken).ConfigureAwait(false));

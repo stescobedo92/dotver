@@ -14,6 +14,9 @@ public interface IMirrorService
     /// <summary>Stores the mirror. A null argument keeps the official source for that item.</summary>
     Task<MirrorConfig> SetAsync(string? installScriptBaseUrl, string? releasesIndexUrl, CancellationToken cancellationToken);
 
+    /// <summary>Like the overload above; a non-null <paramref name="trustMetadata"/> also changes whether the mirror's own hashes are trusted.</summary>
+    Task<MirrorConfig> SetAsync(string? installScriptBaseUrl, string? releasesIndexUrl, bool? trustMetadata, CancellationToken cancellationToken);
+
     Task<bool> ClearAsync(CancellationToken cancellationToken);
 }
 
@@ -70,7 +73,9 @@ public sealed class ConfigDownloadSources : IDownloadSources
             shell,
             releasesIndex,
             hosts.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
-            IsMirrored: true);
+            IsMirrored: true,
+            // Only meaningful for metadata that actually comes from the mirror.
+            TrustMirrorMetadata: mirror.TrustMetadata && mirror.ReleasesIndexUrl is not null);
     }
 }
 
@@ -86,7 +91,10 @@ public sealed class MirrorService : IMirrorService
     public async Task<MirrorConfig?> ShowAsync(CancellationToken cancellationToken) =>
         (await _configStore.LoadAsync(cancellationToken).ConfigureAwait(false)).Mirror;
 
-    public async Task<MirrorConfig> SetAsync(string? installScriptBaseUrl, string? releasesIndexUrl, CancellationToken cancellationToken)
+    public Task<MirrorConfig> SetAsync(string? installScriptBaseUrl, string? releasesIndexUrl, CancellationToken cancellationToken) =>
+        SetAsync(installScriptBaseUrl, releasesIndexUrl, trustMetadata: null, cancellationToken);
+
+    public async Task<MirrorConfig> SetAsync(string? installScriptBaseUrl, string? releasesIndexUrl, bool? trustMetadata, CancellationToken cancellationToken)
     {
         var scripts = string.IsNullOrWhiteSpace(installScriptBaseUrl)
             ? null
@@ -95,15 +103,25 @@ public sealed class MirrorService : IMirrorService
             ? null
             : ValidateUrl(releasesIndexUrl, "releases index URL").AbsoluteUri;
 
-        if (scripts is null && index is null)
+        if (scripts is null && index is null && trustMetadata is null)
         {
             throw new InvalidOperationException("Pass --install-script <url> and/or --releases-index <url>.");
         }
 
         var config = await _configStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+        var effectiveIndex = index ?? config.Mirror?.ReleasesIndexUrl;
+        if (trustMetadata == true && effectiveIndex is null)
+        {
+            throw new InvalidOperationException(
+                "--trust-metadata only applies to a mirrored releases index; pass --releases-index <url> as well.");
+        }
+
         var mirror = new MirrorConfig(
             scripts ?? config.Mirror?.InstallScriptBaseUrl,
-            index ?? config.Mirror?.ReleasesIndexUrl);
+            effectiveIndex,
+            // Trust is never inherited by a different index: naming a new one
+            // without the flag goes back to Microsoft's hashes.
+            trustMetadata ?? (index is null && (config.Mirror?.TrustMetadata ?? false)));
         await _configStore.SaveAsync(config with { Mirror = mirror }, cancellationToken).ConfigureAwait(false);
         return mirror;
     }
@@ -127,12 +145,14 @@ public sealed class MirrorService : IMirrorService
             string.IsNullOrEmpty(uri.UserInfo) &&
             string.IsNullOrEmpty(uri.Query) &&
             string.IsNullOrEmpty(uri.Fragment) &&
+            // The download transport only talks to the default https port.
+            uri.IsDefaultPort &&
             !string.IsNullOrWhiteSpace(uri.Host))
         {
             return uri;
         }
 
         throw new InvalidOperationException(
-            $"The {role} must be an absolute https URL without credentials, query or fragment; got '{TerminalText.Sanitize(value)}'.");
+            $"The {role} must be an absolute https URL on the default port, without credentials, query or fragment; got '{TerminalText.Sanitize(value)}'.");
     }
 }
