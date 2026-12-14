@@ -45,7 +45,7 @@ $package.repository.url = "https://github.com/$Repository.git"
 $package.binaryChecksums = [pscustomobject]$checksums
 $package | ConvertTo-Json -Depth 10 | Set-Content $packageJsonPath -Encoding utf8
 
-foreach ($file in @('bin/dotver.js', 'bin/dotnet.js', 'scripts/install.mjs', 'scripts/lib.mjs')) {
+foreach ($file in @('bin/dotver.js', 'scripts/install.mjs', 'scripts/lib.mjs')) {
     if (-not (Test-Path (Join-Path $output $file))) {
         throw "Package is missing $file (is it ignored by .gitignore?)."
     }

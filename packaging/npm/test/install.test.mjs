@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -113,8 +114,35 @@ test("expectedChecksumFor requires a 64-hex SHA-256 for the asset", () => {
 
 test("assetNameFor maps supported platforms and rejects the rest", () => {
   assert.equal(assetNameFor("win32", "x64"), "dotver-win-x64.exe");
+  // Windows on arm64 runs the x64 build under emulation.
+  assert.equal(assetNameFor("win32", "arm64"), "dotver-win-x64.exe");
   assert.equal(assetNameFor("linux", "x64"), "dotver-linux-x64");
   assert.equal(assetNameFor("darwin", "arm64"), "dotver-osx-arm64");
   assert.equal(assetNameFor("darwin", "x64"), "dotver-osx-x64");
   assert.equal(assetNameFor("freebsd", "x64"), null);
+  // No arm64 Linux build is published: an x64 binary would only fail at run time.
+  assert.equal(assetNameFor("linux", "arm64"), null);
+  assert.equal(assetNameFor("win32", "ia32"), null);
+});
+
+test("the package only puts the dotver command on PATH", () => {
+  const manifest = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+
+  // A `dotnet` bin would shadow the real dotnet for every npm script of any
+  // project that pulls this package in, through a .cmd launcher on Windows.
+  // The shim is installed by dotver itself, under its own directory.
+  assert.deepEqual(Object.keys(manifest.bin), ["dotver"]);
+  assert.equal(fs.existsSync(new URL("../bin/dotnet.js", import.meta.url)), false);
+});
+
+test("postinstall fails on a platform without a published binary", () => {
+  const install = new URL("../scripts/install.mjs", import.meta.url).href;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", `Object.defineProperty(process, "platform", { value: "freebsd" }); await import(${JSON.stringify(install)});`],
+    { encoding: "utf8" });
+
+  // Exiting 0 would leave a package whose launcher can only ever fail.
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /unsupported platform/i);
 });

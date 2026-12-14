@@ -8,8 +8,11 @@ const packageJson = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.j
 
 const assetName = assetNameFor(process.platform, os.arch());
 if (!assetName) {
-  console.warn(`dotver: unsupported platform ${process.platform}/${os.arch()}.`);
-  process.exit(0);
+  // Fail the install: a "successful" one would leave a launcher with no binary.
+  console.error(
+    `dotver: unsupported platform ${process.platform}/${os.arch()}: no binary is published for it. ` +
+    "On a machine with the .NET SDK, use `dotnet tool install -g dotver` instead.");
+  process.exit(1);
 }
 
 const repositoryUrl = packageJson.repository.url.replace(/\.git$/, "");

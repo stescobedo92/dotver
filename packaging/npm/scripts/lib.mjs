@@ -5,14 +5,17 @@ import path from "node:path";
 
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
 
+// Only what the release actually publishes. Returning a binary of another
+// architecture would install a package whose launcher can only fail.
 export function assetNameFor(platform, arch) {
   switch (platform) {
     case "win32":
-      return "dotver-win-x64.exe";
+      // Windows on arm64 runs x64 binaries under emulation.
+      return arch === "x64" || arch === "arm64" ? "dotver-win-x64.exe" : null;
     case "linux":
-      return "dotver-linux-x64";
+      return arch === "x64" ? "dotver-linux-x64" : null;
     case "darwin":
-      return arch === "arm64" ? "dotver-osx-arm64" : "dotver-osx-x64";
+      return arch === "arm64" ? "dotver-osx-arm64" : arch === "x64" ? "dotver-osx-x64" : null;
     default:
       return null;
   }

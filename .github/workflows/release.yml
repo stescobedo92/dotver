@@ -209,7 +209,8 @@ jobs:
           node --check scripts/install.mjs
           node --check scripts/lib.mjs
           test -f bin/dotver.js
-          test -f bin/dotnet.js
+          # The package exposes dotver only: no `dotnet` launcher that would shadow the real one.
+          test ! -e bin/dotnet.js
           npm pack --dry-run
 
       # The secrets context is not allowed in step `if` expressions (it fails

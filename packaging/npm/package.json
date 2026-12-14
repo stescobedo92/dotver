@@ -9,8 +9,7 @@
   },
   "binaryChecksums": {},
   "bin": {
-    "dotver": "./bin/dotver.js",
-    "dotnet": "./bin/dotnet.js"
+    "dotver": "./bin/dotver.js"
   },
   "files": [
     "bin",
