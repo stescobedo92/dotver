@@ -31,8 +31,9 @@ public sealed class StateService : IStateService
     {
         var config = await _configStore.LoadAsync(cancellationToken).ConfigureAwait(false);
         var installations = await _inventoryService.ScanAsync(cancellationToken).ConfigureAwait(false);
-        var sdk = _versionResolver.FindByToken(token, config, installations)
-            ?? throw new InvalidOperationException($"No selectable version found for '{token}'.");
+        var sdk = VersionResolver.EnsureDirectlySelectable(
+            _versionResolver.FindByToken(token, config, installations)
+            ?? throw new InvalidOperationException($"No selectable version found for '{token}'."));
 
         config = config with { CurrentVersion = sdk.Version.Raw };
         await _configStore.SaveAsync(config, cancellationToken).ConfigureAwait(false);
@@ -43,8 +44,9 @@ public sealed class StateService : IStateService
     {
         var config = await _configStore.LoadAsync(cancellationToken).ConfigureAwait(false);
         var installations = await _inventoryService.ScanAsync(cancellationToken).ConfigureAwait(false);
-        var sdk = _versionResolver.FindByToken(token, config, installations)
-            ?? throw new InvalidOperationException($"No selectable version found for '{token}'.");
+        var sdk = VersionResolver.EnsureDirectlySelectable(
+            _versionResolver.FindByToken(token, config, installations)
+            ?? throw new InvalidOperationException($"No selectable version found for '{token}'."));
 
         config = config with { CurrentVersion = sdk.Version.Raw, DefaultVersion = sdk.Version.Raw };
         await _configStore.SaveAsync(config, cancellationToken).ConfigureAwait(false);
@@ -55,8 +57,9 @@ public sealed class StateService : IStateService
     {
         var config = await _configStore.LoadAsync(cancellationToken).ConfigureAwait(false);
         var installations = await _inventoryService.ScanAsync(cancellationToken).ConfigureAwait(false);
-        var sdk = _versionResolver.FindByToken(token, config, installations)
-            ?? throw new InvalidOperationException($"No selectable version found for '{token}'.");
+        var sdk = VersionResolver.EnsureDirectlySelectable(
+            _versionResolver.FindByToken(token, config, installations)
+            ?? throw new InvalidOperationException($"No selectable version found for '{token}'."));
 
         config = config with { DefaultVersion = sdk.Version.Raw };
         await _configStore.SaveAsync(config, cancellationToken).ConfigureAwait(false);

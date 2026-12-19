@@ -195,8 +195,80 @@ public sealed class EnvironmentBootstrapServiceTests
         Assert.Empty(automatic.ProfilesUpdated);
         Assert.Empty(explicitSetup.ProfilesUpdated);
         Assert.False(automatic.PersistentPathUpdated);
+        Assert.False(automatic.ProcessPathUpdated);
+        Assert.False(explicitSetup.ProcessPathUpdated);
+        Assert.False(Directory.Exists(paths.Shims));
+        Assert.False(Directory.Exists(paths.Env));
         Assert.Equal(writesBefore, environment.UserVariableWrites);
         Assert.Contains(explicitSetup.Notes, note => note.Contains("other users", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Bootstrap_WhenExecutableIsWritableByOthers_LeavesExistingShimsAndProfilesUntouched()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        await new EnvironmentBootstrapService(paths, environment, new ShimService(paths, environment))
+            .EnsureConfiguredAsync(CancellationToken.None);
+        var shimPath = Path.Combine(paths.Shims, "dotnet");
+        var originalShim = File.ReadAllText(shimPath);
+        var bashrcPath = Path.Combine(environment.HomeDirectory, ".bashrc");
+        var originalProfile = File.ReadAllText(bashrcPath);
+
+        var shared = sandbox.CreateDirectory("shared-bin");
+        var sharedExe = Path.Combine(shared, "dotver");
+        File.WriteAllText(sharedExe, string.Empty);
+        var variables = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["DOTVER_HOME"] = paths.Home,
+            ["PATH"] = string.Empty
+        };
+        var untrustedEnv = new TestEnvironmentContext(environment.HomeDirectory, sandbox.Root, sharedExe, variables, TestPlatform.Linux);
+        untrustedEnv.SharedLocations.Add(shared);
+        var untrustedPaths = DotVerPaths.From(untrustedEnv);
+
+        var result = await new EnvironmentBootstrapService(untrustedPaths, untrustedEnv, new ShimService(untrustedPaths, untrustedEnv))
+            .EnsureConfiguredAsync(adoptThisHome: true, CancellationToken.None);
+
+        Assert.False(result.PersistentPathUpdated);
+        Assert.False(result.ProcessPathUpdated);
+        Assert.Empty(result.ProfilesUpdated);
+        Assert.Contains(result.Notes, note => note.Contains("other users", StringComparison.Ordinal));
+        Assert.Equal(originalShim, File.ReadAllText(shimPath));
+        Assert.Equal(originalProfile, File.ReadAllText(bashrcPath));
+    }
+
+    [Fact]
+    public async Task Bootstrap_WhenExecutableIsInTempAndHomeIsOutsideTemp_LeavesHomeUntouched()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var permanentHome = Path.Combine(
+            Path.GetPathRoot(sandbox.Root)!,
+            "non-existent-permanent-dotver-" + Guid.NewGuid().ToString("N"),
+            ".dotver");
+        var home = Path.Combine(sandbox.Root, "home");
+        Directory.CreateDirectory(home);
+        var tempExe = Path.Combine(sandbox.Root, "dotver.exe");
+        File.WriteAllText(tempExe, string.Empty);
+        var variables = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["DOTVER_HOME"] = permanentHome,
+            ["PATH"] = string.Empty
+        };
+        var environment = new TestEnvironmentContext(home, sandbox.Root, tempExe, variables, TestPlatform.Windows);
+        var paths = DotVerPaths.From(environment);
+        var writesBefore = environment.UserVariableWrites;
+
+        var result = await new EnvironmentBootstrapService(paths, environment, new ShimService(paths, environment))
+            .EnsureConfiguredAsync(adoptThisHome: true, CancellationToken.None);
+
+        Assert.False(result.PersistentPathUpdated);
+        Assert.False(result.ProcessPathUpdated);
+        Assert.Empty(result.ProfilesUpdated);
+        Assert.False(Directory.Exists(permanentHome));
+        Assert.Equal(writesBefore, environment.UserVariableWrites);
+        Assert.Contains(result.Notes, note => note.Contains("temporary directory", StringComparison.Ordinal));
     }
 
     [Fact]

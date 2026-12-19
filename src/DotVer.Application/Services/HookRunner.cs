@@ -52,6 +52,16 @@ public sealed partial class HookRunner : IHookRunner
             return new HookRunResult(hookEvent, null, Ran: false, 0, null);
         }
 
+        if (_environment.IsWritableByOthers(_paths.Home))
+        {
+            return new HookRunResult(
+                hookEvent,
+                script,
+                Ran: true,
+                126,
+                $"Hook '{TerminalText.Sanitize(script)}' was not run: DOTVER_HOME is in a location other users can write to.");
+        }
+
         if (_environment.IsWindows && BatchFileArguments.IsBatchFile(script!) && !BatchFileArguments.IsInert(script!))
         {
             // `cmd /c <path>` with & ^ % in the path would run something else
@@ -61,7 +71,7 @@ public sealed partial class HookRunner : IHookRunner
                 script,
                 Ran: true,
                 126,
-                $"Hook '{TerminalText.Sanitize(script)}' was not run: its path contains characters cmd.exe interprets (& | < > ^ % \"). Use a .ps1 hook or move DOTVER_HOME.");
+                $"Hook '{TerminalText.Sanitize(script)}' was not run: its path contains characters cmd.exe interprets (& | < > ^ % ! \"). Use a .ps1 hook or move DOTVER_HOME.");
         }
 
         try
@@ -87,7 +97,7 @@ public sealed partial class HookRunner : IHookRunner
             var powerShellHook = Path.Combine(hooksDirectory, hookEvent + ".ps1");
             if (File.Exists(powerShellHook))
             {
-                var pwsh = ExecutableLocator.FindOnPath(_environment, "pwsh.exe")
+                var pwsh = ExecutableLocator.FindOnPath(_environment, "pwsh.exe", [_paths.Shims])
                     ?? throw new InvalidOperationException($"Hook '{TerminalText.Sanitize(powerShellHook)}' needs pwsh.exe on PATH (the current directory is intentionally excluded).");
                 return (powerShellHook, Spec(pwsh, ["-NoProfile", "-NonInteractive", "-File", powerShellHook]));
             }

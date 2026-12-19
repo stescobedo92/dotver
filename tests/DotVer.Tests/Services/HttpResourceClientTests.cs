@@ -113,6 +113,55 @@ public sealed class HttpResourceClientTests
         Assert.Equal("echo install", File.ReadAllText(destination));
     }
 
+    [Fact]
+    public async Task GetString_AbortsWhenDownloadStallsPastReadIdleTimeout()
+    {
+        var handler = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StallingContent(TimeSpan.FromSeconds(5))
+        });
+        var client = new HttpResourceClient(new HttpClient(handler), readIdleTimeout: TimeSpan.FromMilliseconds(50));
+
+        var exception = await Assert.ThrowsAsync<HttpRequestException>(
+            () => client.GetStringAsync(InstallScriptUrl, CancellationToken.None));
+
+        Assert.Contains("stalled", exception.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private sealed class StallingContent(TimeSpan delay) : HttpContent
+    {
+        protected override Task<Stream> CreateContentReadStreamAsync(CancellationToken cancellationToken) =>
+            Task.FromResult<Stream>(new StallingStream(delay));
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            Task.Delay(delay);
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    private sealed class StallingStream(TimeSpan delay) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(delay, cancellationToken);
+            return 0;
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     private static HttpResourceClient CreateClient(StubHandler handler, long? maxResponseBytes = null) =>
         maxResponseBytes is null
             ? new HttpResourceClient(new HttpClient(handler))

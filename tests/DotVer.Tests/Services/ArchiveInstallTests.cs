@@ -246,6 +246,58 @@ public sealed class ArchiveInstallTests
             "8.0", archive, new ArchiveChecksum("sha256", Sha256(archive)), options: null, CancellationToken.None));
     }
 
+    [Fact]
+    public async Task InstallFromArchive_RefusesArchiveExceedingMaxExtractedBytes()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var payload = new string('A', 128);
+        var zipPath = CreateZip(sandbox, "bomb.zip", zip =>
+        {
+            AddText(zip, "dotnet.exe", "host");
+            AddText(zip, "sdk/8.0.412/dotnet.dll", payload);
+        });
+        var zipHarness = new Harness(sandbox, maxBytes: 64);
+
+        var zipEx = await Assert.ThrowsAsync<InvalidOperationException>(() => zipHarness.Service.InstallFromArchiveAsync(
+            "8.0.412", zipPath, new ArchiveChecksum("sha256", Sha256(zipPath)), options: null, CancellationToken.None));
+        Assert.Contains("uncompressed size", zipEx.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(Directory.Exists(Path.Combine(zipHarness.Paths.ManagedInstalls, "8.0.412")));
+        Assert.Empty(Directory.EnumerateDirectories(zipHarness.Paths.ManagedInstalls, ".staging-*"));
+
+        using var linuxSandbox = new TestSandbox(TestPlatform.Linux);
+        var tarPath = CreateTarGz(linuxSandbox, "bomb.tar.gz", tar =>
+        {
+            tar.WriteEntry(RegularFile("dotnet", "host", UnixFileMode.UserRead | UnixFileMode.UserExecute));
+            tar.WriteEntry(RegularFile("sdk/8.0.412/dotnet.dll", payload, UnixFileMode.UserRead));
+        });
+        var tarHarness = new Harness(linuxSandbox, maxBytes: 64);
+
+        var tarEx = await Assert.ThrowsAsync<InvalidOperationException>(() => tarHarness.Service.InstallFromArchiveAsync(
+            "8.0.412", tarPath, new ArchiveChecksum("sha512", Sha512(tarPath)), options: null, CancellationToken.None));
+        Assert.Contains("uncompressed size", tarEx.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(Directory.Exists(Path.Combine(tarHarness.Paths.ManagedInstalls, "8.0.412")));
+        Assert.Empty(Directory.EnumerateDirectories(tarHarness.Paths.ManagedInstalls, ".staging-*"));
+    }
+
+    [Fact]
+    public async Task InstallFromArchive_RefusesArchiveExceedingMaxArchiveEntries()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var zipPath = CreateZip(sandbox, "many.zip", zip =>
+        {
+            AddText(zip, "dotnet.exe", "host");
+            AddText(zip, "sdk/8.0.412/dotnet.dll", "sdk");
+            AddText(zip, "sdk/8.0.412/extra.txt", "3rd");
+        });
+        var harness = new Harness(sandbox, maxEntries: 2);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => harness.Service.InstallFromArchiveAsync(
+            "8.0.412", zipPath, new ArchiveChecksum("sha256", Sha256(zipPath)), options: null, CancellationToken.None));
+
+        Assert.Contains("entry count", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(Directory.Exists(Path.Combine(harness.Paths.ManagedInstalls, "8.0.412")));
+    }
+
     private static PaxTarEntry RegularFile(string name, string content, UnixFileMode mode)
     {
         var entry = new PaxTarEntry(TarEntryType.RegularFile, name) { Mode = mode };
@@ -299,14 +351,18 @@ public sealed class ArchiveInstallTests
 
     private sealed class Harness
     {
-        public Harness(TestSandbox sandbox)
+        public Harness(TestSandbox sandbox, int? maxEntries = null, long? maxBytes = null)
         {
             var environment = sandbox.CreateEnvironment();
             Paths = DotVerPaths.From(environment);
             var config = new InMemoryConfigStore(DotVerConfig.Empty);
             var inventory = new InventoryService(Paths, environment, config);
             Process = new FakeProcessRunner();
-            Service = new InstallService(Paths, environment, new NoHttp(), Process, inventory);
+            Service = new InstallService(Paths, environment, new NoHttp(), Process, inventory)
+            {
+                MaxArchiveEntries = maxEntries ?? InstallService.DefaultMaxArchiveEntries,
+                MaxExtractedBytes = maxBytes ?? InstallService.DefaultMaxExtractedBytes
+            };
         }
 
         public DotVerPaths Paths { get; }

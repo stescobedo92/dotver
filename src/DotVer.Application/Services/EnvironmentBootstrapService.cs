@@ -30,6 +30,31 @@ public sealed class EnvironmentBootstrapService : IEnvironmentBootstrapService
 
     public async Task<EnvironmentBootstrapResult> EnsureConfiguredAsync(bool adoptThisHome, CancellationToken cancellationToken)
     {
+        // A location other users can write to is never modified or persisted:
+        // planted links could redirect writes or hijack shims before persistence checks run.
+        if (_environment.IsWritableByOthers(_paths.Home))
+        {
+            return new EnvironmentBootstrapResult(
+                _paths.Shims,
+                PersistentPathUpdated: false,
+                ProcessPathUpdated: false,
+                [],
+                [
+                    $"DOTVER_HOME ({_paths.Home}) is in a location other users can write to, so shims, PATH and shell profiles were not configured. " +
+                    "Use a directory only you can write to."
+                ]);
+        }
+
+        if (UnsafeLauncherReason() is { } launcherReason)
+        {
+            return new EnvironmentBootstrapResult(
+                _paths.Shims,
+                PersistentPathUpdated: false,
+                ProcessPathUpdated: false,
+                [],
+                [launcherReason]);
+        }
+
         // Shims live inside DOTVER_HOME, the one directory dotver owns. Everything
         // below mutates user-owned state and is subject to the opt-out.
         await _shimService.InstallAsync(cancellationToken).ConfigureAwait(false);
@@ -264,6 +289,47 @@ public sealed class EnvironmentBootstrapService : IEnvironmentBootstrapService
     /// <param name="AddNew">Add what is missing: new profile blocks, the user PATH entry, the persisted DOTVER_HOME.</param>
     /// <param name="AdoptForeignBlocks">Rewrite a profile block that points at another home.</param>
     private readonly record struct Persistence(bool AddNew, bool AdoptForeignBlocks);
+
+    private string? UnsafeLauncherReason()
+    {
+        var processPath = _environment.ProcessPath;
+        var entryPath = _environment.EntryAssemblyPath;
+        var runsAsManagedDll = Path.GetExtension(entryPath).Equals(".dll", StringComparison.OrdinalIgnoreCase) &&
+                               Path.GetFileName(processPath).StartsWith("dotnet", StringComparison.OrdinalIgnoreCase);
+
+        if (IsWritableLauncherPath(processPath) || (runsAsManagedDll && IsWritableLauncherPath(entryPath)))
+        {
+            return $"The running dotver executable ({TerminalText.Sanitize(runsAsManagedDll ? entryPath : processPath)}) is in a location other users can write to, so shims, PATH and shell profiles were not pointed at it.";
+        }
+
+        var tempRoot = Path.GetTempPath();
+        if (!IsInDirectory(_paths.Home, tempRoot, _environment.IsWindows) &&
+            (IsInDirectory(processPath, tempRoot, _environment.IsWindows) ||
+             (runsAsManagedDll && IsInDirectory(entryPath, tempRoot, _environment.IsWindows))))
+        {
+            return $"The running dotver executable ({TerminalText.Sanitize(runsAsManagedDll ? entryPath : processPath)}) is inside a temporary directory, so existing shims and shell profiles were left untouched.";
+        }
+
+        return null;
+    }
+
+    private bool IsWritableLauncherPath(string path) =>
+        Path.IsPathFullyQualified(path) && _environment.IsWritableByOthers(path);
+
+    private static bool IsInDirectory(string candidatePath, string directoryPath, bool isWindows)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath) || !Path.IsPathFullyQualified(candidatePath) ||
+            string.IsNullOrWhiteSpace(directoryPath) || !Path.IsPathFullyQualified(directoryPath))
+        {
+            return false;
+        }
+
+        var fullCandidate = Path.TrimEndingDirectorySeparator(Path.GetFullPath(candidatePath));
+        var fullDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directoryPath));
+        var comparison = isWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return string.Equals(fullCandidate, fullDirectory, comparison) ||
+               fullCandidate.StartsWith(fullDirectory + Path.DirectorySeparatorChar, comparison);
+    }
 
     private Persistence DecidePersistence(bool adoptThisHome, List<string> notes)
     {

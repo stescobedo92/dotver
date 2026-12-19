@@ -7,17 +7,20 @@ public sealed class ShellService : IShellService
     private readonly IExecService _execService;
     private readonly IProcessRunner _processRunner;
     private readonly IEnvironmentContext _environment;
+    private readonly DotVerPaths? _paths;
 
-    public ShellService(IExecService execService, IProcessRunner processRunner, IEnvironmentContext environment)
+    public ShellService(IExecService execService, IProcessRunner processRunner, IEnvironmentContext environment, DotVerPaths? paths = null)
     {
         _execService = execService;
         _processRunner = processRunner;
         _environment = environment;
+        _paths = paths;
     }
 
     public async Task<ProcessResult> SpawnShellAsync(string token, string? shellOverride, CancellationToken cancellationToken)
     {
-        var sdk = await _execService.ResolveSdkAsync(token, cancellationToken).ConfigureAwait(false);
+        var sdk = VersionResolver.EnsureDirectlySelectable(
+            await _execService.ResolveSdkAsync(token, cancellationToken).ConfigureAwait(false));
         var shell = ResolveShell(shellOverride);
         var environment = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
         {
@@ -81,10 +84,11 @@ public sealed class ShellService : IShellService
     private string? FindOnPath(string name)
     {
         var bare = Path.GetFileName(name);
-        var found = ExecutableLocator.FindOnPath(_environment, bare);
+        var excluded = _paths is null ? null : new[] { _paths.Shims };
+        var found = ExecutableLocator.FindOnPath(_environment, bare, excluded);
         if (found is null && _environment.IsWindows && !bare.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
         {
-            found = ExecutableLocator.FindOnPath(_environment, bare + ".exe");
+            found = ExecutableLocator.FindOnPath(_environment, bare + ".exe", excluded);
         }
 
         return found;

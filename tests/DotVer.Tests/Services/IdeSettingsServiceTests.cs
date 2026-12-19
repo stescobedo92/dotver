@@ -140,4 +140,25 @@ public sealed class IdeSettingsServiceTests
 
         Assert.Equal("[1, 2]", File.ReadAllText(Path.Combine(vscode, "settings.json")));
     }
+
+    [Fact]
+    public void WriteVsCode_RefusesIntermediateLinkedDirectoryUnderAnchor()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var sdk = sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var repo = sandbox.CreateDirectory("repo");
+        var outside = sandbox.CreateDirectory("outside");
+        var nestedOutside = Directory.CreateDirectory(Path.Combine(outside, "nested")).FullName;
+        var linkedSub = Path.Combine(repo, "linked-sub");
+        if (!SymlinkSupport.TryCreateDirectory(linkedSub, outside))
+        {
+            return; // symlink creation needs a privilege this runner lacks
+        }
+
+        var exception = Assert.Throws<InvalidOperationException>(
+            () => new IdeSettingsService().WriteVsCode(Path.Combine("linked-sub", "nested"), sdk, repo));
+
+        Assert.Contains("link", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(Directory.Exists(Path.Combine(nestedOutside, ".vscode")));
+    }
 }

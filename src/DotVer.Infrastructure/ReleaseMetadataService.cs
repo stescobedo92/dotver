@@ -19,6 +19,7 @@ public sealed class ReleaseMetadataService : IReleaseMetadataService
     private const int MaxReleases = 500;
     private const int MaxSdksPerRelease = 32;
     private const int MaxCvesPerRelease = 512;
+    private static readonly TimeSpan ReadIdleTimeout = TimeSpan.FromSeconds(30);
 
     private readonly HttpClient _httpClient;
 
@@ -67,7 +68,7 @@ public sealed class ReleaseMetadataService : IReleaseMetadataService
         using var buffer = new MemoryStream();
         var chunk = new byte[81920];
         int read;
-        while ((read = await stream.ReadAsync(chunk, cancellationToken).ConfigureAwait(false)) > 0)
+        while ((read = await ReadChunkAsync(stream, chunk.AsMemory(), cancellationToken).ConfigureAwait(false)) > 0)
         {
             if (buffer.Length + read > maxBytes)
             {
@@ -78,6 +79,20 @@ public sealed class ReleaseMetadataService : IReleaseMetadataService
         }
 
         return Encoding.UTF8.GetString(buffer.ToArray());
+    }
+
+    private static async ValueTask<int> ReadChunkAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(ReadIdleTimeout);
+        try
+        {
+            return await stream.ReadAsync(buffer, timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new HttpRequestException($"Release metadata download stalled for more than {ReadIdleTimeout.TotalSeconds:0.#} seconds and was aborted.");
+        }
     }
 
     private static string? FindReleasesJsonUrl(string indexPayload, string channel)

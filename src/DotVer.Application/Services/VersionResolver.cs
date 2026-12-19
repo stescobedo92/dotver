@@ -52,7 +52,8 @@ public sealed class VersionResolver : IVersionResolver
         // when it is the only build of that version).
         var ordered = installations
             .OrderByDescending(static sdk => sdk.Version)
-            .ThenBy(sdk => _hostArchitecture is not null && !Architectures.MatchesHost(sdk.Architecture, _hostArchitecture) ? 1 : 0);
+            .ThenBy(sdk => _hostArchitecture is not null && !Architectures.MatchesHost(sdk.Architecture, _hostArchitecture) ? 1 : 0)
+            .ThenByDescending(static sdk => sdk.CanBeUsedDirectly);
 
         var exact = ordered.FirstOrDefault(sdk => string.Equals(sdk.Version.Raw, resolved, StringComparison.OrdinalIgnoreCase));
         if (exact is not null)
@@ -78,5 +79,18 @@ public sealed class VersionResolver : IVersionResolver
         }
 
         return ordered.FirstOrDefault(PrefixMatches);
+    }
+
+    public static SdkInstallation EnsureDirectlySelectable(SdkInstallation sdk)
+    {
+        ArgumentNullException.ThrowIfNull(sdk);
+        if (!sdk.CanBeUsedDirectly)
+        {
+            throw new InvalidOperationException(
+                $"SDK {sdk.Version.Raw} lives in a shared multi-SDK root ('{TerminalText.Sanitize(sdk.HostRoot)}') and cannot be selected directly without global.json. " +
+                $"Run 'dotver install {sdk.Version.Raw}' to install an isolated copy, or pin this project with 'dotver local {sdk.Version.Raw}'.");
+        }
+
+        return sdk;
     }
 }

@@ -245,7 +245,7 @@ app.Configure(config =>
         .WithDescription("Scans a directory tree for global.json pins and reports which are satisfied; --ensure installs the missing SDKs (--dry-run only lists them). Exits non-zero if any pin is missing.");
 
     config.AddCommand<InstallCommand>("install")
-        .WithDescription("Installs one or more isolated SDKs (dotver install 8.0 9.0 lts) using the official .NET install script, or a single local archive with --from <zip|tar.gz> --sha256|--sha512 <hex>; then syncs recorded global tools (--no-tools skips) and runs the post-install hook.");
+        .WithDescription("Installs one or more isolated SDKs (dotver install 8.0 9.0 lts) from SHA-512 verified official release archives, or a single local archive with --from <zip|tar.gz> --sha256|--sha512 <hex>; then syncs recorded global tools (--no-tools skips) and runs the post-install hook.");
 
     config.AddCommand<DownloadCommand>("download")
         .WithDescription("Downloads the official SDK archives for one or more versions and RIDs (default: this machine's RID), verifies their SHA-512 and writes .sha512 sidecars: dotver download 8.0 9.0 --rid linux-x64 --rid win-x64 --out ./archives");
@@ -317,7 +317,7 @@ app.Configure(config =>
         .WithDescription("Clears the persisted current version (falls back to default/global.json/system).");
 
     config.AddCommand<SelfUpdateCommand>("self-update")
-        .WithDescription("Updates the dotver binary from GitHub releases after verifying checksums.txt; --check only reports.");
+        .WithDescription("Updates the dotver binary from GitHub releases after verifying checksums.txt (add --require-attestation to also verify GitHub build provenance via gh); --check only reports.");
 
     config.AddCommand<SelfUninstallCommand>("self-uninstall")
         .WithDescription("Removes shims, profile snippets, PATH/registry entries and ~/.dotver (dry run without --yes; --keep-sdks keeps installs/ and runtimes/).");

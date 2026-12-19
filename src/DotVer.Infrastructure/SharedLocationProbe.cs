@@ -64,18 +64,12 @@ internal static partial class SharedLocationProbe
     /// <summary>Null when the path holds more links than <see cref="MaxLinks"/> (a loop).</summary>
     internal static Route? Follow(string path)
     {
-        var full = Path.GetFullPath(path);
-        var root = Path.GetPathRoot(full);
-        if (string.IsNullOrEmpty(root) || !Path.IsPathFullyQualified(full))
-        {
-            throw new IOException("Not an absolute path.");
-        }
-
+        var (root, remainder) = AnchorPath(path);
         var directories = new List<string>();
         var entered = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         var links = new List<string>();
         var pending = new Stack<string>();
-        Push(pending, full[root.Length..]);
+        Push(pending, remainder);
 
         var physical = root;
         Enter(root);
@@ -170,6 +164,78 @@ internal static partial class SharedLocationProbe
         }
     }
 
+    // Anchors relative paths against cwd without lexically collapsing `..`
+    // before links are walked, and rejects Windows UNC/device roots.
+    private static (string Root, string Remainder) AnchorPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new IOException("Not an absolute path.");
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            var anchoredUnix = path.StartsWith('/')
+                ? path
+                : Directory.GetCurrentDirectory().TrimEnd('/') + "/" + path;
+            return ("/", anchoredUnix[1..]);
+        }
+
+        var candidate = path.Replace('/', '\\');
+        string anchored;
+        if (Path.IsPathFullyQualified(candidate))
+        {
+            anchored = candidate;
+        }
+        else if (candidate[0] == '\\')
+        {
+            var currentRoot = Path.GetPathRoot(Directory.GetCurrentDirectory())
+                ?? throw new IOException("Not an absolute path.");
+            anchored = currentRoot.TrimEnd('\\') + candidate;
+        }
+        else if (!string.IsNullOrEmpty(Path.GetPathRoot(candidate)))
+        {
+            throw new IOException("Unsupported drive-relative path.");
+        }
+        else
+        {
+            anchored = Directory.GetCurrentDirectory().TrimEnd('\\') + "\\" + candidate;
+        }
+
+        var root = Path.GetPathRoot(anchored);
+        if (string.IsNullOrEmpty(root) || !Path.IsPathFullyQualified(anchored))
+        {
+            throw new IOException("Not an absolute path.");
+        }
+
+        if (!IsLocalWindowsRoot(root))
+        {
+            throw new IOException("Network or device paths cannot be verified as private.");
+        }
+
+        return (root, anchored[root.Length..]);
+    }
+
+    internal static bool IsLocalWindowsRoot(string root)
+    {
+        if (root.Length == 3 && char.IsAsciiLetter(root[0]) && root[1] == ':' && root[2] == '\\')
+        {
+            return true;
+        }
+
+        if (root.Length == 7 && root.StartsWith(@"\\?\", StringComparison.Ordinal) &&
+            char.IsAsciiLetter(root[4]) && root[5] == ':' && root[6] == '\\')
+        {
+            return true;
+        }
+
+        // \\?\Volume{<guid>}\
+        return root.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase) &&
+               root.EndsWith(@"}\", StringComparison.Ordinal) &&
+               root.Length == 49 &&
+               Guid.TryParse(root.AsSpan(11, 36), out _);
+    }
+
     // Root is null for a relative target, which continues from where the walk is.
     internal static (string? Root, string Remainder) SplitLinkTarget(string target, string from)
     {
@@ -186,25 +252,31 @@ internal static partial class SharedLocationProbe
             target = @"\\?\" + target;
         }
 
-        if (Path.IsPathFullyQualified(target))
+        var normalized = target.Replace('/', '\\');
+        if (Path.IsPathFullyQualified(normalized))
         {
-            var root = Path.GetPathRoot(target)!;
-            return (root, target[root.Length..]);
+            var root = Path.GetPathRoot(normalized)!;
+            if (!IsLocalWindowsRoot(root))
+            {
+                throw new IOException("Network or device link targets cannot be verified as private.");
+            }
+
+            return (root, normalized[root.Length..]);
         }
 
-        if (target.Length > 0 && target[0] is '\\' or '/')
+        if (normalized.Length > 0 && normalized[0] == '\\')
         {
             // "\dir": the root of the volume the walk is on.
-            return (Path.GetPathRoot(from), target);
+            return (Path.GetPathRoot(from), normalized);
         }
 
-        if (!string.IsNullOrEmpty(Path.GetPathRoot(target)))
+        if (!string.IsNullOrEmpty(Path.GetPathRoot(normalized)))
         {
             // "C:dir" depends on a per-drive current directory nobody can vouch for.
             throw new IOException("Unsupported link target.");
         }
 
-        return (null, target);
+        return (null, normalized);
     }
 
     // ------------------------------------------------------------------ Unix
@@ -216,10 +288,12 @@ internal static partial class SharedLocationProbe
         // to the directory it is in, and that directory is on the route.
         var user = geteuid();
         var group = getegid();
+        var userGroupIsPrivate = user == group &&
+                                 IsPrivateGroupInTables(user, group, TryReadText("/etc/passwd"), TryReadText("/etc/group"));
         foreach (var directory in route.Directories)
         {
             var owner = ReadOwner(directory);
-            if (IsSharedUnixDirectory(File.GetUnixFileMode(directory), owner, user, group))
+            if (IsSharedUnixDirectory(File.GetUnixFileMode(directory), owner, user, group, userGroupIsPrivate))
             {
                 return true;
             }
@@ -227,7 +301,7 @@ internal static partial class SharedLocationProbe
             // An ACL grants what the mode bits do not show.
             if (OperatingSystem.IsLinux())
             {
-                if (LinuxAclsGrantOthersWrite(directory, owner!.Value.Gid, user, group))
+                if (LinuxAclsGrantOthersWrite(directory, owner!.Value.Gid, user, group, userGroupIsPrivate))
                 {
                     return true;
                 }
@@ -241,7 +315,101 @@ internal static partial class SharedLocationProbe
         return false;
     }
 
-    private static bool LinuxAclsGrantOthersWrite(string directory, uint owningGroup, uint user, uint group)
+    private static string? TryReadText(string path)
+    {
+        try
+        {
+            return File.Exists(path) ? File.ReadAllText(path) : null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Confirms from local account tables that <paramref name="group"/> is
+    /// exclusive to <paramref name="user"/> (no other primary users in passwd,
+    /// no other members in group, and the user is actually defined locally).
+    /// Fails closed when the user or tables cannot be inspected.
+    /// </summary>
+    internal static bool IsPrivateGroupInTables(uint user, uint group, string? passwdContent, string? groupContent)
+    {
+        if (user != group || passwdContent is null || groupContent is null)
+        {
+            return false;
+        }
+
+        var ownUserNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var rawLine in passwdContent.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0 || line.StartsWith('#'))
+            {
+                continue;
+            }
+
+            var fields = line.Split(':');
+            if (fields.Length < 4 ||
+                !uint.TryParse(fields[2], NumberStyles.None, CultureInfo.InvariantCulture, out var entryUid) ||
+                !uint.TryParse(fields[3], NumberStyles.None, CultureInfo.InvariantCulture, out var entryGid))
+            {
+                return false;
+            }
+
+            if (entryUid == user)
+            {
+                if (string.IsNullOrEmpty(fields[0]))
+                {
+                    return false;
+                }
+
+                ownUserNames.Add(fields[0]);
+            }
+            else if (entryGid == group)
+            {
+                return false;
+            }
+        }
+
+        if (ownUserNames.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (var rawLine in groupContent.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0 || line.StartsWith('#'))
+            {
+                continue;
+            }
+
+            var fields = line.Split(':');
+            if (fields.Length < 4 ||
+                !uint.TryParse(fields[2], NumberStyles.None, CultureInfo.InvariantCulture, out var entryGid))
+            {
+                return false;
+            }
+
+            if (entryGid != group)
+            {
+                continue;
+            }
+
+            foreach (var member in fields[3].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (!ownUserNames.Contains(member))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static bool LinuxAclsGrantOthersWrite(string directory, uint owningGroup, uint user, uint group, bool userGroupIsPrivate = true)
     {
         var buffer = new byte[64 * 1024];
         return LinuxAclAttributesGrantOthersWrite(
@@ -252,7 +420,8 @@ internal static partial class SharedLocationProbe
             },
             owningGroup,
             user,
-            group);
+            group,
+            userGroupIsPrivate);
     }
 
     /// <summary>
@@ -261,7 +430,7 @@ internal static partial class SharedLocationProbe
     /// returns the attribute's value, or null and the errno of the failure.
     /// </summary>
     internal static bool LinuxAclAttributesGrantOthersWrite(
-        Func<string, (byte[]? Value, int Error)> read, uint owningGroup, uint user, uint group)
+        Func<string, (byte[]? Value, int Error)> read, uint owningGroup, uint user, uint group, bool userGroupIsPrivate = true)
     {
         const int noSuchAttribute = 61;   // ENODATA: there is no such ACL
         const int notSupported = 95;      // ENOTSUP: this file system does not keep that kind
@@ -291,8 +460,8 @@ internal static partial class SharedLocationProbe
 
             var shared = attribute switch
             {
-                "system.posix_acl_access" or "system.posix_acl_default" => PosixAclGrantsOthersWrite(value, owningGroup, user, group),
-                "system.nfs4_acl" => Nfs4AclGrantsOthersWrite(value, owningGroup, user, group),
+                "system.posix_acl_access" or "system.posix_acl_default" => PosixAclGrantsOthersWrite(value, owningGroup, user, group, userGroupIsPrivate),
+                "system.nfs4_acl" => Nfs4AclGrantsOthersWrite(value, owningGroup, user, group, userGroupIsPrivate),
 
                 // A Windows security descriptor (CIFS/SMB) or a rich ACL decides
                 // access here, in a form this code does not interpret.
@@ -313,7 +482,7 @@ internal static partial class SharedLocationProbe
     /// to four bytes. An NFS server reports one for every file, mirroring the
     /// mode when nobody set anything else.
     /// </summary>
-    internal static bool Nfs4AclGrantsOthersWrite(ReadOnlySpan<byte> acl, uint owningGroup, uint user, uint group)
+    internal static bool Nfs4AclGrantsOthersWrite(ReadOnlySpan<byte> acl, uint owningGroup, uint user, uint group, bool userGroupIsPrivate = true)
     {
         const int fixedPart = 16;
         const uint allow = 0, lastKnownType = 3, whoIsAGroup = 0x40;
@@ -360,7 +529,7 @@ internal static partial class SharedLocationProbe
             }
             else if (who.SequenceEqual("GROUP@"u8))
             {
-                trusted = owningGroup == group && owningGroup == user;
+                trusted = userGroupIsPrivate && owningGroup == group && owningGroup == user;
             }
             else if (who.SequenceEqual("EVERYONE@"u8))
             {
@@ -371,7 +540,7 @@ internal static partial class SharedLocationProbe
                 // A server that maps no names sends numbers. A name ("alice@example.org")
                 // cannot be matched to an account from here, so it is someone else.
                 trusted = uint.TryParse(who, NumberStyles.None, CultureInfo.InvariantCulture, out var id) &&
-                          ((flags & whoIsAGroup) != 0 ? id == group && id == user : id == 0 || id == user);
+                          ((flags & whoIsAGroup) != 0 ? userGroupIsPrivate && id == group && id == user : id == 0 || id == user);
             }
 
             if (!trusted)
@@ -433,7 +602,7 @@ internal static partial class SharedLocationProbe
     /// Reads a POSIX ACL in its stored form: a little-endian version word (2),
     /// then one { tag, permissions, id } record of eight bytes per entry.
     /// </summary>
-    internal static bool PosixAclGrantsOthersWrite(ReadOnlySpan<byte> acl, uint owningGroup, uint user, uint group)
+    internal static bool PosixAclGrantsOthersWrite(ReadOnlySpan<byte> acl, uint owningGroup, uint user, uint group, bool userGroupIsPrivate = true)
     {
         const int headerSize = 4, entrySize = 8, version = 2, write = 2;
         const ushort namedUser = 0x02, owningGroupEntry = 0x04, namedGroup = 0x08, maskEntry = 0x10, everyoneElse = 0x20;
@@ -464,8 +633,8 @@ internal static partial class SharedLocationProbe
             var shared = tag switch
             {
                 namedUser => (permissions & mask & write) != 0 && id != 0 && id != user,
-                owningGroupEntry => (permissions & mask & write) != 0 && !(owningGroup == group && owningGroup == user),
-                namedGroup => (permissions & mask & write) != 0 && !(id == group && id == user),
+                owningGroupEntry => (permissions & mask & write) != 0 && !(userGroupIsPrivate && owningGroup == group && owningGroup == user),
+                namedGroup => (permissions & mask & write) != 0 && !(userGroupIsPrivate && id == group && id == user),
                 everyoneElse => (permissions & write) != 0,
                 _ => false // the owner (judged by who it is) and the mask itself
             };
@@ -482,7 +651,7 @@ internal static partial class SharedLocationProbe
     /// The rule OpenSSH applies to a home directory (StrictModes): it belongs
     /// to the user or to root, and nobody else can write to it.
     /// </summary>
-    internal static bool IsSharedUnixDirectory(UnixFileMode mode, (uint Uid, uint Gid)? owner, uint user, uint group)
+    internal static bool IsSharedUnixDirectory(UnixFileMode mode, (uint Uid, uint Gid)? owner, uint user, uint group, bool userGroupIsPrivate = true)
     {
         if ((mode & UnixFileMode.OtherWrite) != 0)
         {
@@ -496,9 +665,8 @@ internal static partial class SharedLocationProbe
             return true;
         }
 
-        // Group write is harmless only for the user's own private group
-        // (the gid == uid convention); any other group has other members.
-        return (mode & UnixFileMode.GroupWrite) != 0 && !(known.Gid == group && known.Gid == user);
+        // Group write is harmless only for a group proven exclusive to the user.
+        return (mode & UnixFileMode.GroupWrite) != 0 && !(userGroupIsPrivate && known.Gid == group && known.Gid == user);
     }
 
     private const int AtFdCwd = -100;

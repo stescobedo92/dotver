@@ -229,6 +229,12 @@ public sealed class DoctorService : IDoctorService
 
         // Registered roots are never auto-removed: a missing root may just be
         // a disconnected drive. They are reported by Diagnose only.
-        return (new DotVerConfig(current, @default, aliases, [.. config.RegisteredRoots]), fixes);
+        return (config with
+        {
+            CurrentVersion = current,
+            DefaultVersion = @default,
+            Aliases = aliases,
+            RegisteredRoots = [.. config.RegisteredRoots]
+        }, fixes);
     }
 }

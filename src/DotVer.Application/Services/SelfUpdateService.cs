@@ -27,6 +27,8 @@ public interface ISelfUpdateService
     Task<SelfUpdateCheck> CheckAsync(string? version, bool allowUnofficialSource, CancellationToken cancellationToken);
 
     Task<SelfUpdateOutcome> UpdateAsync(string? version, bool allowUnofficialSource, CancellationToken cancellationToken);
+
+    Task<SelfUpdateOutcome> UpdateAsync(string? version, bool allowUnofficialSource, bool requireAttestation, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -38,24 +40,36 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
 {
     public const string DefaultRepository = "stescobedo92/dotver";
     public const string RepositoryVariable = "DOTVER_UPDATE_REPOSITORY";
+    public const string RequireAttestationVariable = "DOTVER_REQUIRE_ATTESTATION";
 
     private const long MaxAssetBytes = 256L * 1024 * 1024;
     private const long MaxChecksumsBytes = 1024 * 1024;
 
     private readonly IReleaseFeed _feed;
     private readonly IEnvironmentContext _environment;
+    private readonly IProcessRunner? _processRunner;
+    private readonly DotVerPaths? _paths;
 
-    public SelfUpdateService(IReleaseFeed feed, IEnvironmentContext environment)
+    public SelfUpdateService(
+        IReleaseFeed feed,
+        IEnvironmentContext environment,
+        IProcessRunner? processRunner = null,
+        DotVerPaths? paths = null)
     {
         _feed = feed;
         _environment = environment;
+        _processRunner = processRunner;
+        _paths = paths;
     }
 
     public Task<SelfUpdateCheck> CheckAsync(string? version, CancellationToken cancellationToken) =>
         CheckAsync(version, allowUnofficialSource: false, cancellationToken);
 
     public Task<SelfUpdateOutcome> UpdateAsync(string? version, CancellationToken cancellationToken) =>
-        UpdateAsync(version, allowUnofficialSource: false, cancellationToken);
+        UpdateAsync(version, allowUnofficialSource: false, requireAttestation: false, cancellationToken);
+
+    public Task<SelfUpdateOutcome> UpdateAsync(string? version, bool allowUnofficialSource, CancellationToken cancellationToken) =>
+        UpdateAsync(version, allowUnofficialSource, requireAttestation: false, cancellationToken);
 
     public async Task<SelfUpdateCheck> CheckAsync(string? version, bool allowUnofficialSource, CancellationToken cancellationToken)
     {
@@ -69,7 +83,7 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
         return BuildCheck(release, repository, version is not null);
     }
 
-    public async Task<SelfUpdateOutcome> UpdateAsync(string? version, bool allowUnofficialSource, CancellationToken cancellationToken)
+    public async Task<SelfUpdateOutcome> UpdateAsync(string? version, bool allowUnofficialSource, bool requireAttestation, CancellationToken cancellationToken)
     {
         var repository = ResolveRepository();
         if (RefuseUnofficial(repository, allowUnofficialSource) is { } refusal)
@@ -112,7 +126,7 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
                 $"Checksum mismatch for {assetName}: expected {expected}, got {actual}. The binary was not replaced.");
         }
 
-        ReplaceExecutable(check.ExecutablePath, bytes);
+        await ReplaceExecutableAsync(check.ExecutablePath, bytes, repository, IsAttestationRequired(requireAttestation), cancellationToken).ConfigureAwait(false);
         var note = _environment.IsWindows
             ? $"The previous binary was kept as {check.ExecutablePath}.old (a running image cannot be deleted); the next self-update removes it."
             : null;
@@ -260,46 +274,114 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
             : throw new InvalidOperationException($"{RepositoryVariable} must look like owner/repo.");
     }
 
-    private void ReplaceExecutable(string target, byte[] bytes)
+    private bool IsAttestationRequired(bool requireAttestation)
     {
-        var directory = Path.GetDirectoryName(target)!;
+        if (requireAttestation)
+        {
+            return true;
+        }
+
+        var value = _environment.GetEnvironmentVariable(RequireAttestationVariable)?.Trim();
+        return value is not null &&
+               (value == "1" ||
+                string.Equals(value, "true", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(value, "yes", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private async Task ReplaceExecutableAsync(
+        string target,
+        byte[] bytes,
+        string repository,
+        bool requireAttestation,
+        CancellationToken cancellationToken)
+    {
+        var targetInfo = new FileInfo(target);
+        var resolvedTarget = targetInfo.LinkTarget is not null
+            ? targetInfo.ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? target
+            : target;
+
+        if (_environment.IsWritableByOthers(target) || _environment.IsWritableByOthers(resolvedTarget))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to replace '{TerminalText.Sanitize(resolvedTarget)}': it is in a location other users can write to.");
+        }
+
+        var directory = Path.GetDirectoryName(resolvedTarget)!;
         var temp = Path.Combine(directory, $".dotver-update-{Guid.NewGuid():N}.tmp");
         try
         {
-            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16, useAsync: true))
             {
-                stream.Write(bytes);
+                await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (requireAttestation)
+            {
+                await VerifyAttestationAsync(temp, repository, cancellationToken).ConfigureAwait(false);
             }
 
             if (!OperatingSystem.IsWindows())
             {
-                File.SetUnixFileMode(temp,
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
-                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                var mode = File.Exists(resolvedTarget)
+                    ? (File.GetUnixFileMode(resolvedTarget) | UnixFileMode.UserRead | UnixFileMode.UserExecute) &
+                      ~(UnixFileMode.GroupWrite | UnixFileMode.OtherWrite)
+                    : UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                      UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                      UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+                File.SetUnixFileMode(temp, mode);
             }
 
             if (_environment.IsWindows)
             {
                 // A running image can be renamed but not overwritten or deleted.
-                var old = target + ".old";
+                var old = resolvedTarget + ".old";
                 TryDelete(old);
                 if (File.Exists(old))
                 {
-                    old = $"{target}.{Guid.NewGuid():N}.old";
+                    old = $"{resolvedTarget}.{Guid.NewGuid():N}.old";
                 }
 
-                File.Move(target, old);
-                File.Move(temp, target);
+                File.Move(resolvedTarget, old);
+                File.Move(temp, resolvedTarget);
                 return;
             }
 
-            File.Move(temp, target, overwrite: true);
+            File.Move(temp, resolvedTarget, overwrite: true);
         }
         catch
         {
             TryDelete(temp);
             throw;
+        }
+    }
+
+    private async Task VerifyAttestationAsync(string artifactPath, string repository, CancellationToken cancellationToken)
+    {
+        if (_processRunner is null)
+        {
+            throw new InvalidOperationException("Build provenance attestation verification requires a process runner.");
+        }
+
+        var ghName = _environment.IsWindows ? "gh.exe" : "gh";
+        var excluded = _paths is null ? null : new[] { _paths.Shims };
+        var ghPath = ExecutableLocator.FindOnPath(_environment, ghName, excluded)
+            ?? throw new InvalidOperationException(
+                "GitHub CLI ('gh') was not found on PATH (the current directory is intentionally excluded); cannot verify build provenance attestation.");
+
+        var result = await _processRunner.RunAsync(
+            new ProcessSpec(
+                ghPath,
+                ["attestation", "verify", artifactPath, "--repo", repository, "--signer-workflow", $"{repository}/.github/workflows/release.yml"],
+                WorkingDirectory: _environment.HomeDirectory,
+                MaxCapturedCharsPerStream: 8192),
+            cancellationToken).ConfigureAwait(false);
+
+        if (result.ExitCode != 0)
+        {
+            var detail = TerminalText.Sanitize((result.StandardError.Length > 0 ? result.StandardError : result.StandardOutput).Trim());
+            throw new InvalidOperationException(
+                $"Build provenance attestation verification failed for {Path.GetFileName(artifactPath)} ({repository})." +
+                (detail.Length == 0 ? string.Empty : " " + detail));
         }
     }
 
@@ -342,7 +424,7 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
         return null;
     }
 
-    /// <summary>Compares release versions by numeric core; a prerelease sorts below the same core without suffix.</summary>
+    /// <summary>Compares release versions by SemVer 2.0 rules (numeric core, then dot-separated prerelease identifiers).</summary>
     internal static int CompareVersions(string left, string right)
     {
         var (leftCore, leftPre) = Split(left);
@@ -353,25 +435,68 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
             return byCore;
         }
 
-        return (leftPre, rightPre) switch
+        if (leftPre is null && rightPre is null)
         {
-            (false, true) => 1,
-            (true, false) => -1,
-            _ => 0
-        };
+            return 0;
+        }
 
-        static (Version Core, bool Prerelease) Split(string value)
+        if (leftPre is null)
+        {
+            return 1;
+        }
+
+        if (rightPre is null)
+        {
+            return -1;
+        }
+
+        return ComparePrerelease(leftPre, rightPre);
+
+        static (Version Core, string? Prerelease) Split(string value)
         {
             var trimmed = value.Trim().TrimStart('v', 'V');
-            var cut = trimmed.IndexOfAny(['-', '+']);
-            var prerelease = cut >= 0 && trimmed[cut] == '-';
-            var core = cut >= 0 ? trimmed[..cut] : trimmed;
+            var plus = trimmed.IndexOf('+');
+            if (plus >= 0)
+            {
+                trimmed = trimmed[..plus];
+            }
+
+            var dash = trimmed.IndexOf('-');
+            var prerelease = dash >= 0 && dash + 1 < trimmed.Length ? trimmed[(dash + 1)..] : null;
+            var core = dash >= 0 ? trimmed[..dash] : trimmed;
             if (core.Count(static c => c == '.') == 1)
             {
                 core += ".0";
             }
 
             return (Version.TryParse(core, out var parsed) ? parsed : new Version(0, 0, 0), prerelease);
+        }
+
+        static int ComparePrerelease(string leftIdentifiers, string rightIdentifiers)
+        {
+            var leftParts = leftIdentifiers.Split('.');
+            var rightParts = rightIdentifiers.Split('.');
+            for (var i = 0; i < Math.Min(leftParts.Length, rightParts.Length); i++)
+            {
+                var a = leftParts[i];
+                var b = rightParts[i];
+                var aNumeric = long.TryParse(a, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var aValue);
+                var bNumeric = long.TryParse(b, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var bValue);
+                var comparison = (aNumeric, bNumeric) switch
+                {
+                    (true, true) => aValue.CompareTo(bValue),
+                    (true, false) => -1,
+                    (false, true) => 1,
+                    _ => string.Compare(a, b, StringComparison.OrdinalIgnoreCase)
+                };
+
+                if (comparison != 0)
+                {
+                    return comparison;
+                }
+            }
+
+            return leftParts.Length.CompareTo(rightParts.Length);
         }
     }
 

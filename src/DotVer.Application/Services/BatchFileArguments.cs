@@ -16,5 +16,5 @@ public static class BatchFileArguments
 
     /// <summary>True when cmd.exe treats every character of the value as data.</summary>
     public static bool IsInert(string value) =>
-        !value.Any(static c => c is '&' or '|' or '<' or '>' or '^' or '%' or '"' || char.IsControl(c));
+        !value.Any(static c => c is '&' or '|' or '<' or '>' or '^' or '%' or '!' or '"' || char.IsControl(c));
 }

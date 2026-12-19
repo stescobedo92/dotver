@@ -69,6 +69,7 @@ public sealed class ExecServiceTests
     [InlineData("in<file")]
     [InlineData("^x")]
     [InlineData("%PATH%")]
+    [InlineData("!SECRET!")]
     [InlineData("a\"b")]
     public async Task Execute_BatchFileTarget_RefusesAnArgumentCmdWouldInterpret(string argument)
     {
@@ -112,6 +113,29 @@ public sealed class ExecServiceTests
         var resolved = await harness.Service.ResolveSdkAsync("lts", CancellationToken.None);
 
         Assert.Equal("8.0.412", resolved.Version.Raw);
+    }
+
+    [Fact]
+    public async Task Execute_MultiSdkRootNotDirectlySelectable_RefusesWithoutRunning()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var sharedSdk = new SdkInstallation(
+            SdkVersion.Parse("8.0.412"),
+            @"C:\Program Files\dotnet",
+            @"C:\Program Files\dotnet\sdk\8.0.412",
+            @"C:\Program Files\dotnet\dotnet.exe",
+            SdkOriginKind.OfficialInstallRoot,
+            "shared",
+            IsManaged: false,
+            CanBeUsedDirectly: false,
+            "known-root");
+        var harness = new Harness(sandbox, [sharedSdk], new ProcessResult(0, string.Empty, string.Empty));
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => harness.Service.ExecuteAsync("8.0.412", ["dotnet", "--version"], captureOutput: false, CancellationToken.None));
+
+        Assert.Contains("multi-SDK root", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(harness.Process.Invocations);
     }
 
     private sealed class Harness

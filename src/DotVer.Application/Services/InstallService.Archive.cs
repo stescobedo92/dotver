@@ -12,12 +12,18 @@ namespace DotVer.Application;
 /// </summary>
 public sealed partial class InstallService
 {
+    public const long DefaultMaxExtractedBytes = 8L * 1024 * 1024 * 1024;
+    public const int DefaultMaxArchiveEntries = 100_000;
+
     // rwxr-xr-x at most: setuid/setgid/sticky never survive extraction, and
     // neither do group/other write bits (an SDK other users could rewrite).
     private const UnixFileMode PermissionBits =
         UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
         UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
         UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+
+    internal long MaxExtractedBytes { get; init; } = DefaultMaxExtractedBytes;
+    internal int MaxArchiveEntries { get; init; } = DefaultMaxArchiveEntries;
 
     public async Task<InstallOutcome> InstallFromArchiveAsync(
         string version,
@@ -239,7 +245,12 @@ public sealed partial class InstallService
         }
         else
         {
-            var releases = runtime == "aspnetcore" ? catalog.AspNetCoreRuntimes : catalog.DotnetRuntimes;
+            var releases = runtime switch
+            {
+                "aspnetcore" => catalog.AspNetCoreRuntimes,
+                "windowsdesktop" => catalog.WindowsDesktopRuntimes,
+                _ => catalog.DotnetRuntimes
+            };
             var release = version is null
                 ? releases.FirstOrDefault()
                 : releases.FirstOrDefault(candidate => string.Equals(candidate.Version, version, StringComparison.OrdinalIgnoreCase));
@@ -282,12 +293,20 @@ public sealed partial class InstallService
             await ExtractArchiveAsync(archive, staging, cancellationToken).ConfigureAwait(false);
 
             var hostFile = Path.Combine(staging, _environment.IsWindows ? "dotnet.exe" : "dotnet");
-            if (!File.Exists(hostFile))
+            if (runtime is null)
             {
-                throw new InvalidOperationException($"{file.Name} is not a .NET archive (no dotnet host at its root).");
+                if (!File.Exists(hostFile) || !Directory.Exists(Path.Combine(staging, "sdk", resolvedVersion)))
+                {
+                    throw new InvalidOperationException($"{file.Name} is not a .NET SDK {resolvedVersion} archive (missing dotnet host or sdk/{resolvedVersion}).");
+                }
+            }
+            else if (!Directory.Exists(Path.Combine(staging, "shared", FrameworkDirectory(runtime), resolvedVersion)))
+            {
+                throw new InvalidOperationException(
+                    $"{file.Name} is not a {runtime} runtime {resolvedVersion} archive (missing shared/{FrameworkDirectory(runtime)}/{resolvedVersion}).");
             }
 
-            if (!OperatingSystem.IsWindows())
+            if (!OperatingSystem.IsWindows() && File.Exists(hostFile))
             {
                 File.SetUnixFileMode(hostFile, File.GetUnixFileMode(hostFile) | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
             }
@@ -394,9 +413,17 @@ public sealed partial class InstallService
     private void ExtractZip(string archive, string staging, CancellationToken cancellationToken)
     {
         using var zip = ZipFile.OpenRead(archive);
+        long totalExtractedBytes = 0;
+        var entryCount = 0;
+        var buffer = new byte[1 << 16];
         foreach (var entry in zip.Entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (++entryCount > MaxArchiveEntries)
+            {
+                throw new InvalidOperationException($"Refusing to extract archive: entry count exceeds the {MaxArchiveEntries}-entry limit.");
+            }
+
             var unixMode = (entry.ExternalAttributes >> 16) & 0xFFFF;
             if ((unixMode & 0xF000) == 0xA000)
             {
@@ -418,7 +445,19 @@ public sealed partial class InstallService
             using (var source = entry.Open())
             using (var target = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                source.CopyTo(target);
+                int read;
+                while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    totalExtractedBytes += read;
+                    if (totalExtractedBytes > MaxExtractedBytes)
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to extract archive: uncompressed size exceeds the {MaxExtractedBytes}-byte limit.");
+                    }
+
+                    target.Write(buffer, 0, read);
+                }
             }
 
             if (!OperatingSystem.IsWindows() && (unixMode & 0x1FF) != 0)
@@ -434,8 +473,16 @@ public sealed partial class InstallService
         await using var gzip = new GZipStream(file, CompressionMode.Decompress);
         await using var reader = new TarReader(gzip, leaveOpen: false);
 
+        long totalExtractedBytes = 0;
+        var entryCount = 0;
+        var buffer = new byte[1 << 16];
         while (await reader.GetNextEntryAsync(copyData: false, cancellationToken).ConfigureAwait(false) is { } entry)
         {
+            if (++entryCount > MaxArchiveEntries)
+            {
+                throw new InvalidOperationException($"Refusing to extract archive: entry count exceeds the {MaxArchiveEntries}-entry limit.");
+            }
+
             switch (entry.EntryType)
             {
                 case TarEntryType.Directory:
@@ -456,7 +503,18 @@ public sealed partial class InstallService
                     {
                         if (entry.DataStream is not null)
                         {
-                            await entry.DataStream.CopyToAsync(target, cancellationToken).ConfigureAwait(false);
+                            int read;
+                            while ((read = await entry.DataStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+                            {
+                                totalExtractedBytes += read;
+                                if (totalExtractedBytes > MaxExtractedBytes)
+                                {
+                                    throw new InvalidOperationException(
+                                        $"Refusing to extract archive: uncompressed size exceeds the {MaxExtractedBytes}-byte limit.");
+                                }
+
+                                await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                            }
                         }
                     }
 

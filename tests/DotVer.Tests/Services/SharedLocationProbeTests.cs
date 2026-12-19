@@ -292,4 +292,73 @@ public sealed class SharedLocationProbeTests
             return output;
         }
     }
+
+    [Fact]
+    public void Follow_StepsUpFromPhysicalLinkTarget_NotLexically()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var realNested = Directory.CreateDirectory(Path.Combine(sandbox.Root, "real", "nested")).FullName;
+        var realLeaf = Directory.CreateDirectory(Path.Combine(sandbox.Root, "real", "leaf")).FullName;
+        var link = Path.Combine(sandbox.Root, "link");
+        if (!SymlinkSupport.TryCreateDirectory(link, realNested))
+        {
+            return; // symlink creation needs a privilege this runner lacks
+        }
+
+        // Lexically `link/../leaf` would look like `<sandbox>/leaf`, skipping `real`.
+        var route = SharedLocationProbe.Follow(Path.Combine(sandbox.Root, "link", "..", "leaf"));
+
+        Assert.NotNull(route);
+        Assert.Contains(route!.Links, candidate => candidate.EndsWith("link", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(route.Directories, dir => dir.EndsWith(Path.Combine("real", "nested"), StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(route.Directories, dir => dir.EndsWith(Path.Combine("real", "leaf"), StringComparison.OrdinalIgnoreCase));
+        Assert.EndsWith(Path.Combine("real", "leaf"), route.Destination, StringComparison.OrdinalIgnoreCase);
+        Assert.True(Directory.Exists(realLeaf));
+    }
+
+    [Theory]
+    [InlineData(@"C:\", true)]
+    [InlineData(@"\\?\C:\", true)]
+    [InlineData(@"\\?\Volume{0f3a9c1e-7b2d-4c55-9a10-6f2e8d4b1c33}\", true)]
+    [InlineData(@"\\server\share", false)]
+    [InlineData(@"\\?\UNC\server\share", false)]
+    [InlineData(@"\\.\pipe", false)]
+    [InlineData(@"\\?\Volume{not-a-guid}\", false)]
+    public void IsLocalWindowsRoot_RejectsUncAndDevicePaths_AndAcceptsDriveAndVolumeGuid(string root, bool expected)
+    {
+        Assert.Equal(expected, SharedLocationProbe.IsLocalWindowsRoot(root));
+    }
+
+    [Fact]
+    public void WindowsUncPath_IsAlwaysReportedAsShared()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        Assert.True(SharedLocationProbe.IsWritableByOthers(@"\\server.invalid\share\dotver"));
+    }
+
+    [Fact]
+    public void IsPrivateGroupInTables_VerifiesExclusiveMembershipAndFailsClosed()
+    {
+        const string privatePasswd = "alice:x:1000:1000:Alice:/home/alice:/bin/bash\nbob:x:1001:1001:Bob:/home/bob:/bin/bash\n";
+        const string privateGroup = "alice:x:1000:\nbob:x:1001:\n";
+        Assert.True(SharedLocationProbe.IsPrivateGroupInTables(1000, 1000, privatePasswd, privateGroup));
+
+        const string sharedPrimaryPasswd = "alice:x:1000:1000::/home/alice:/bin/bash\nbob:x:1001:1000::/home/bob:/bin/bash\n";
+        Assert.False(SharedLocationProbe.IsPrivateGroupInTables(1000, 1000, sharedPrimaryPasswd, privateGroup));
+
+        const string extraMemberGroup = "alice:x:1000:bob\n";
+        Assert.False(SharedLocationProbe.IsPrivateGroupInTables(1000, 1000, privatePasswd, extraMemberGroup));
+
+        // External directory user (not in /etc/passwd) or unreadable tables fail closed.
+        Assert.False(SharedLocationProbe.IsPrivateGroupInTables(2000, 2000, privatePasswd, privateGroup));
+        Assert.False(SharedLocationProbe.IsPrivateGroupInTables(1000, 1000, null, privateGroup));
+        Assert.False(SharedLocationProbe.IsPrivateGroupInTables(1000, 1000, privatePasswd, null));
+
+        // When group exclusivity is not proven, GroupWrite is treated as shared even if gid == uid.
+        Assert.True(SharedLocationProbe.IsSharedUnixDirectory(GroupWritable, (1000, 1000), user: 1000, group: 1000, userGroupIsPrivate: false));
+    }
 }

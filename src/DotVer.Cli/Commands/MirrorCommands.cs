@@ -67,8 +67,8 @@ internal sealed class MirrorShowCommand : AsyncCommandBase<MirrorShowSettings>
         }
 
         console.MarkupLine(
-            "[yellow]Mirror active.[/] [grey]The install script is only used on Windows, where it must carry Microsoft's Authenticode signature; " +
-            "Linux and macOS install verified archives and never run a remote script. audit always uses the official index.[/]");
+            "[yellow]Mirror active.[/] [grey]All platforms install SHA-512 verified archives directly and never run a remote script. " +
+            "audit always uses the official index.[/]");
         console.MarkupLine(sources.TrustMirrorMetadata
             ? "[yellow]The mirror's metadata is trusted:[/] [grey]archive hashes come from the mirror, so they only prove the transfer, not the origin. Use --verify-metadata to anchor them at Microsoft again.[/]"
             : "[grey]Archive hashes are taken from Microsoft's release metadata; the mirror only serves the bytes. A network that cannot reach Microsoft needs 'dotver mirror set --trust-metadata'.[/]");

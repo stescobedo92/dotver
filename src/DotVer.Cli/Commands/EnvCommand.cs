@@ -40,6 +40,8 @@ internal sealed class EnvCommand : AsyncCommandBase<EnvSettings>
                 ?? throw new InvalidOperationException("No SDK is currently selected. Pass a token, e.g. 'dotver env 8.0'.");
         }
 
+        VersionResolver.EnsureDirectlySelectable(sdk);
+
         if (settings.Directory is not null && !settings.VsCode)
         {
             throw new InvalidOperationException("--dir only applies together with --vscode.");
@@ -59,7 +61,7 @@ internal sealed class EnvCommand : AsyncCommandBase<EnvSettings>
         if (settings.VsCode)
         {
             var directory = string.IsNullOrWhiteSpace(settings.Directory) ? _environment.CurrentDirectory : settings.Directory;
-            var result = _ideSettingsService.WriteVsCode(directory, sdk);
+            var result = _ideSettingsService.WriteVsCode(directory, sdk, _environment.CurrentDirectory);
             if (settings.Json)
             {
                 global::System.Console.Out.WriteLine(JsonReports.ForIdeSettings(result));

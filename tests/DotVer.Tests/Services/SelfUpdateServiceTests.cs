@@ -193,6 +193,91 @@ public sealed class SelfUpdateServiceTests
         Assert.Equal("installed by a package manager", File.ReadAllText(processPath));
     }
 
+    [Fact]
+    public async Task CompareVersions_OrdersPrereleasesBySemVerRules()
+    {
+        Assert.True(SelfUpdateService.CompareVersions("0.6.0-rc.2", "0.6.0-rc.1") > 0);
+        Assert.True(SelfUpdateService.CompareVersions("0.6.0-alpha.10", "0.6.0-alpha.2") > 0);
+        Assert.True(SelfUpdateService.CompareVersions("0.6.0", "0.6.0-rc.2") > 0);
+        Assert.Equal(0, SelfUpdateService.CompareVersions("0.6.0+build.1", "0.6.0+build.2"));
+
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        environment.ProductVersion = "0.6.0-rc.1";
+        File.WriteAllText(environment.ProcessPath, "rc1");
+        var service = new SelfUpdateService(FeedWith("v0.6.0-rc.2", ("dotver-linux-x64", "rc2")), environment);
+
+        var check = await service.CheckAsync(version: null, CancellationToken.None);
+
+        Assert.True(check.UpdateAvailable);
+        Assert.Equal("0.6.0-rc.2", check.LatestVersion);
+    }
+
+    [Fact]
+    public async Task Update_WithRequireAttestation_VerifiesWithGhBeforeReplacing_AndAbortsOnFailure()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        environment.ProductVersion = "0.3.0";
+        File.WriteAllText(environment.ProcessPath, "old");
+        var tools = sandbox.CreateDirectory("tools");
+        File.WriteAllText(Path.Combine(tools, "gh"), string.Empty);
+        environment.SetUserEnvironmentVariable("PATH", tools);
+        var feed = FeedWith("v0.4.0", ("dotver-linux-x64", "new binary"));
+
+        var failingRunner = new FakeProcessRunner(_ => new ProcessResult(1, string.Empty, "no attestation found"));
+        var failingService = new SelfUpdateService(feed, environment, failingRunner, DotVerPaths.From(environment));
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => failingService.UpdateAsync(version: null, allowUnofficialSource: false, requireAttestation: true, CancellationToken.None));
+        Assert.Contains("attestation", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("old", File.ReadAllText(environment.ProcessPath));
+        Assert.Empty(Directory.EnumerateFiles(Path.GetDirectoryName(environment.ProcessPath)!, ".dotver-update-*"));
+
+        var passingRunner = new FakeProcessRunner(_ => new ProcessResult(0, "Verified", string.Empty));
+        var passingService = new SelfUpdateService(feed, environment, passingRunner, DotVerPaths.From(environment));
+
+        var outcome = await passingService.UpdateAsync(version: null, allowUnofficialSource: false, requireAttestation: true, CancellationToken.None);
+
+        Assert.True(outcome.Updated);
+        Assert.Equal("new binary", File.ReadAllText(environment.ProcessPath));
+        var spec = Assert.Single(passingRunner.Invocations);
+        Assert.Equal(Path.Combine(tools, "gh"), spec.FileName);
+        Assert.Equal("attestation", spec.Arguments[0]);
+        Assert.Equal("verify", spec.Arguments[1]);
+        Assert.Contains("--repo", spec.Arguments);
+        Assert.Contains("stescobedo92/dotver", spec.Arguments);
+        Assert.Contains("stescobedo92/dotver/.github/workflows/release.yml", spec.Arguments);
+    }
+
+    [Fact]
+    public async Task Update_ThroughSymlink_ReplacesTargetAndKeepsSymlink()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var realDir = sandbox.CreateDirectory("opt-dotver");
+        var realBin = Path.Combine(realDir, "dotver");
+        File.WriteAllText(realBin, "old");
+        var binDir = sandbox.CreateDirectory("local-bin");
+        var linkBin = Path.Combine(binDir, "dotver");
+        if (!SymlinkSupport.TryCreateFile(linkBin, realBin))
+        {
+            return; // symlink creation needs a privilege this runner lacks
+        }
+
+        var variables = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { ["PATH"] = string.Empty };
+        var environment = new TestEnvironmentContext(sandbox.CreateDirectory("home"), sandbox.Root, linkBin, variables, TestPlatform.Linux)
+        {
+            ProductVersion = "0.3.0"
+        };
+        var service = new SelfUpdateService(FeedWith("v0.4.0", ("dotver-linux-x64", "new binary")), environment);
+
+        var outcome = await service.UpdateAsync(version: null, CancellationToken.None);
+
+        Assert.True(outcome.Updated);
+        Assert.Equal("new binary", File.ReadAllText(realBin));
+        Assert.NotNull(new FileInfo(linkBin).LinkTarget);
+    }
+
     private static FakeReleaseFeed FeedWith(string tag, params (string Name, string Content)[] assets)
     {
         var feed = new FakeReleaseFeed();

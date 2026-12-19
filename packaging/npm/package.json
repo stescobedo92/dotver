@@ -13,8 +13,7 @@
   },
   "files": [
     "bin",
-    "scripts",
-    "vendor"
+    "scripts"
   ],
   "scripts": {
     "postinstall": "node ./scripts/install.mjs",

@@ -7,7 +7,7 @@
 - Interactive TUI/CLI with `Spectre.Console`.
 - Cross-platform: Windows, Linux, and macOS.
 - Detection of installed SDKs via official root, `DOTNET_ROOT`, `PATH`, and manually registered roots.
-- Isolated installations in `~/.dotver/installs/<version>` from the official SDK archives, verified against the SHA-512 in the release metadata before anything is extracted (on Windows through the Authenticode-signed `dotnet-install.ps1`), several at once (`install 8.0 9.0 lts`), from a local archive on air-gapped machines (`install --from`), or through a corporate mirror (`mirror set`). Verified SDK archives for any OS/architecture can be prepared with `dotver download` (RIDs resolved the way the `dotnet` host does it). Cross-architecture installs live in `installs/<version>--<arch>` and are never auto-selected; runtime-only installs live in `~/.dotver/runtimes/`.
+- Isolated installations in `~/.dotver/installs/<version>` from the official SDK archives (`.zip` on Windows, `.tar.gz` on Linux/macOS), verified against the SHA-512 in the release metadata before anything is extracted, several at once (`install 8.0 9.0 lts`), from a local archive on air-gapped machines (`install --from`), or through a corporate mirror (`mirror set`). Verified SDK archives for any OS/architecture can be prepared with `dotver download` (RIDs resolved the way the `dotnet` host does it). Cross-architecture installs live in `installs/<version>--<arch>` and are never auto-selected; runtime-only installs live in `~/.dotver/runtimes/`.
 - Per-project SDK pins in `global.json` (`dotver local`), one-command onboarding on any machine (`dotver ensure`), and monorepo-wide onboarding (`dotver scan --ensure`).
 - A readable explanation of which SDK is active and why (`dotver explain`).
 - Shims to intercept `dotnet --info`, `dotnet --list-sdks`, and `dotnet --version`, plus one-off runs with a specific SDK (`dotver exec`), matrix runs across SDKs (`dotver each`), and pinned interactive shells (`dotver shell`) that never change your global selection.
@@ -560,10 +560,10 @@ A mirror serves bytes; it does not vouch for them:
   `dotver mirror set --trust-metadata`: the mirror's hashes are then used as
   they are, which only proves the transfer was intact. `--verify-metadata`
   goes back.
-- **The install script is only used on Windows**, where the mirrored
-  `dotnet-install.ps1` must carry a valid Microsoft Authenticode signature.
-  On Linux and macOS no script is downloaded or run: dotver installs the
-  verified archive itself.
+- **No remote install script is executed on any platform.** Windows, Linux and
+  macOS all download the archive directly and verify its SHA-512 before
+  extracting it (the `--install-script` mirror setting is kept for backward
+  compatibility).
 
 ```bash
 $ dotver mirror show
@@ -590,7 +590,7 @@ Mirror saved.
 │ Extra allowed hosts         │ mirror.corp.example                                           │
 │ Archive hashes              │ Microsoft's release metadata                                  │
 └─────────────────────────────┴───────────────────────────────────────────────────────────────┘
-Mirror active. The install script is only used on Windows, where it must carry Microsoft's Authenticode signature; Linux and macOS install verified archives and never run a remote script. audit always uses the official index.
+Mirror active. All platforms install SHA-512 verified archives directly and never run a remote script. audit always uses the official index.
 Archive hashes are taken from Microsoft's release metadata; the mirror only serves the bytes. A network that cannot reach Microsoft needs 'dotver mirror set --trust-metadata'.
 
 $ dotver mirror set --install-script http://mirror.corp.example/dotnet

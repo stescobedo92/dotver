@@ -89,6 +89,33 @@ public sealed class DoctorPruneServiceTests
     }
 
     [Fact]
+    public async Task Fix_PreservesMirrorConfigWhenRepairingState()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        Directory.CreateDirectory(paths.Shims);
+        File.WriteAllText(Path.Combine(paths.Shims, "dotnet.cmd"), string.Empty);
+
+        var mirror = new MirrorConfig("https://mirror.corp.example/scripts", "https://mirror.corp.example/releases-index.json", TrustMetadata: true);
+        var configStore = new InMemoryConfigStore(new DotVerConfig(
+            "6.0.999",
+            "8.0.412",
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["gone"] = "6.0.999" },
+            [],
+            mirror));
+        var inventory = new InventoryService(paths, environment, configStore);
+        var doctor = new DoctorService(inventory, configStore, new GlobalJsonService(), new FakeBootstrap(paths), paths, environment);
+
+        await doctor.FixAsync(CancellationToken.None);
+
+        var saved = await configStore.LoadAsync(CancellationToken.None);
+        Assert.Null(saved.CurrentVersion);
+        Assert.Equal(mirror, saved.Mirror);
+    }
+
+    [Fact]
     public async Task Fix_IsTheExplicitRequestToMakeThisHomeTheConfiguredOne()
     {
         using var sandbox = new TestSandbox(TestPlatform.Windows);

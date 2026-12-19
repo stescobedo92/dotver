@@ -11,7 +11,7 @@ if (!assetName) {
   // Fail the install: a "successful" one would leave a launcher with no binary.
   console.error(
     `dotver: unsupported platform ${process.platform}/${os.arch()}: no binary is published for it. ` +
-    "On a machine with the .NET SDK, use `dotnet tool install -g dotver` instead.");
+    "Download a release binary or build from source from https://github.com/stescobedo92/dotver/releases instead.");
   process.exit(1);
 }
 

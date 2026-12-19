@@ -87,86 +87,71 @@ public sealed class InstallServiceTests
         Assert.Equal("9.0.100", channel.LatestSdkVersion);
     }
 
+    private const string WinSdkUrl = "https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.100/dotnet-sdk-8.0.100-win-x64.zip";
+    private const string WinDesktopRuntimeUrl = "https://builds.dotnet.microsoft.com/dotnet/WindowsDesktop/8.0.11/windowsdesktop-runtime-8.0.11-win-x64.zip";
+
     [Fact]
-    public async Task Install_OnWindows_VerifiesTheScriptSignatureBeforeRunningIt()
+    public async Task Install_OnWindows_InstallsFromTheVerifiedZipArchiveAndRunsNoRemoteScript()
     {
         using var sandbox = new TestSandbox(TestPlatform.Windows);
-        var environment = sandbox.CreateEnvironment();
-        var pwsh = PlantPwsh(sandbox, environment);
-        var config = new InMemoryConfigStore(DotVerConfig.Empty);
-        var inventory = new InventoryService(DotVerPaths.From(environment), environment, config);
-        var http = new FakeHttpResourceClient("{}", allowDownloads: true);
-        var process = new FakeProcessRunner();
-        var service = new InstallService(DotVerPaths.From(environment), environment, http, process, inventory);
+        var archive = FakeDotnetFeed.SdkZip("8.0.100");
+        var (service, feed, process, paths) = CreatePlatform(sandbox, FakeDotnetFeed.SdkReleaseJson(
+            "8.0.100", FakeDotnetFeed.FileJson("dotnet-sdk-win-x64.zip", "win-x64", WinSdkUrl, FakeDotnetFeed.Sha512(archive))));
+        feed.Files[WinSdkUrl] = archive;
 
-        // The fake installer installs nothing, so validation fails afterwards;
-        // the process log is what this test is about.
-        await Assert.ThrowsAsync<InvalidOperationException>(
-            () => service.InstallAsync("8.0.100", options: null, CancellationToken.None));
+        var outcome = await service.InstallAsync("8.0", options: null, CancellationToken.None);
 
-        Assert.Equal(2, process.Invocations.Count);
-        var check = process.Invocations[0];
-        var install = process.Invocations[1];
-        Assert.Equal(pwsh, check.FileName);
-        Assert.Contains("-Command", check.Arguments);
-        Assert.Contains(check.Arguments, argument => argument.Contains("Get-AuthenticodeSignature", StringComparison.Ordinal));
-        var scriptPath = Path.Combine(DotVerPaths.From(environment).Scripts, "dotnet-install.ps1");
-        Assert.Equal(scriptPath, check.EnvironmentVariables?["DOTVER_SCRIPT"]);
-        Assert.Contains("-File", install.Arguments);
-        Assert.Contains(scriptPath, install.Arguments);
-        // Neither child inherits the caller's directory, which may be a cloned repository.
-        Assert.Equal(environment.HomeDirectory, check.WorkingDirectory);
-        Assert.Equal(environment.HomeDirectory, install.WorkingDirectory);
+        Assert.Equal("8.0.100", outcome.Installation.Version.Raw);
+        Assert.False(outcome.WasAlreadyInstalled);
+        Assert.True(File.Exists(Path.Combine(paths.ManagedInstalls, "8.0.100", "dotnet.exe")));
+        Assert.True(File.Exists(Path.Combine(paths.ManagedInstalls, "8.0.100", "sdk", "8.0.100", "dotnet.dll")));
+        Assert.Empty(feed.ScriptDownloads);
+        Assert.Empty(process.Invocations);
+        var downloads = Path.Combine(paths.Cache, "archives");
+        Assert.True(!Directory.Exists(downloads) || !Directory.EnumerateFileSystemEntries(downloads).Any());
     }
 
     [Fact]
-    public async Task Install_OnWindows_WhenTheScriptFails_ReportsASanitizedBoundedError()
+    public async Task Install_OnWindows_RefusesAZipArchiveThatDoesNotMatchThePublishedSha512()
     {
         using var sandbox = new TestSandbox(TestPlatform.Windows);
-        var environment = sandbox.CreateEnvironment();
-        PlantPwsh(sandbox, environment);
-        var inventory = new InventoryService(DotVerPaths.From(environment), environment, new InMemoryConfigStore(DotVerConfig.Empty));
-        var noisy = "\u001b]0;owned\u0007" + new string('x', 20_000) + "the real reason";
-        var process = new FakeProcessRunner(spec => spec.Arguments.Contains("-Command")
-            ? new ProcessResult(0, string.Empty, string.Empty)
-            : new ProcessResult(1, string.Empty, noisy));
-        var service = new InstallService(DotVerPaths.From(environment), environment, new FakeHttpResourceClient("{}", allowDownloads: true), process, inventory);
+        var genuine = FakeDotnetFeed.SdkZip("8.0.100");
+        var (service, feed, process, paths) = CreatePlatform(sandbox, FakeDotnetFeed.SdkReleaseJson(
+            "8.0.100", FakeDotnetFeed.FileJson("dotnet-sdk-win-x64.zip", "win-x64", WinSdkUrl, FakeDotnetFeed.Sha512(genuine))));
+        feed.Files[WinSdkUrl] = FakeDotnetFeed.SdkZip("8.0.100").Concat(new byte[] { 0 }).ToArray();
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(
             () => service.InstallAsync("8.0.100", options: null, CancellationToken.None));
 
-        // The script's stderr is remote-influenced text headed for the terminal.
-        Assert.DoesNotContain(exception.Message, static c => char.IsControl(c));
-        Assert.True(exception.Message.Length <= 2200, $"message length {exception.Message.Length}");
-        Assert.EndsWith("the real reason", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("Checksum mismatch", exception.Message, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(Path.Combine(paths.ManagedInstalls, "8.0.100")));
+        Assert.Empty(process.Invocations);
+        var downloads = Path.Combine(paths.Cache, "archives");
+        Assert.True(!Directory.Exists(downloads) || !Directory.EnumerateFileSystemEntries(downloads).Any());
     }
 
     [Fact]
-    public async Task Install_OnWindows_AbortsAndDeletesTheScriptWhenTheSignatureCheckFails()
+    public async Task InstallRuntime_OnWindows_InstallsTheVerifiedWindowsDesktopArchive()
     {
         using var sandbox = new TestSandbox(TestPlatform.Windows);
-        var environment = sandbox.CreateEnvironment();
-        PlantPwsh(sandbox, environment);
-        var config = new InMemoryConfigStore(DotVerConfig.Empty);
-        var inventory = new InventoryService(DotVerPaths.From(environment), environment, config);
-        var http = new FakeHttpResourceClient("{}", allowDownloads: true);
-        var process = new FakeProcessRunner(spec => spec.Arguments.Contains("-Command")
-            ? new ProcessResult(1, string.Empty, "Signature status: NotSigned")
-            : new ProcessResult(0, string.Empty, string.Empty));
-        var service = new InstallService(DotVerPaths.From(environment), environment, http, process, inventory);
+        var archive = FakeDotnetFeed.RuntimeZip("Microsoft.WindowsDesktop.App", "8.0.11");
+        var (service, feed, process, paths) = CreatePlatform(sandbox, FakeDotnetFeed.RuntimeReleaseJson(
+            "windowsdesktop", "8.0.11",
+            FakeDotnetFeed.FileJson("windowsdesktop-runtime-win-x64.zip", "win-x64", WinDesktopRuntimeUrl, FakeDotnetFeed.Sha512(archive))));
+        feed.Files[WinDesktopRuntimeUrl] = archive;
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => service.InstallAsync("8.0.100", options: null, CancellationToken.None));
+        var outcome = await service.InstallRuntimeAsync("8.0", "windowsdesktop", architecture: null, CancellationToken.None);
 
-        Assert.Contains("signature", exception.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.Single(process.Invocations);
-        Assert.False(File.Exists(Path.Combine(DotVerPaths.From(environment).Scripts, "dotnet-install.ps1")));
+        Assert.Equal(["8.0.11"], outcome.InstalledVersions);
+        Assert.True(File.Exists(Path.Combine(paths.ManagedRuntimes, "windowsdesktop-8.0", "shared", "Microsoft.WindowsDesktop.App", "8.0.11", "Microsoft.WindowsDesktop.App.deps.json")));
+        Assert.Empty(feed.ScriptDownloads);
+        Assert.Empty(process.Invocations);
     }
 
     private const string UnixSdkUrl = "https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.100/dotnet-sdk-8.0.100-linux-x64.tar.gz";
     private const string UnixRuntimeUrl = "https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/8.0.11/aspnetcore-runtime-8.0.11-linux-x64.tar.gz";
 
-    private static (InstallService Service, FakeDotnetFeed Feed, FakeProcessRunner Process, DotVerPaths Paths) CreateUnix(TestSandbox sandbox, params string[] releases)
+    private static (InstallService Service, FakeDotnetFeed Feed, FakeProcessRunner Process, DotVerPaths Paths) CreatePlatform(TestSandbox sandbox, params string[] releases)
     {
         var environment = sandbox.CreateEnvironment();
         environment.SetUserEnvironmentVariable("DOTVER_NO_CACHE", "1");
@@ -178,6 +163,9 @@ public sealed class InstallServiceTests
         var inventory = new InventoryService(paths, environment, new InMemoryConfigStore(DotVerConfig.Empty));
         return (new InstallService(paths, environment, feed, process, inventory), feed, process, paths);
     }
+
+    private static (InstallService Service, FakeDotnetFeed Feed, FakeProcessRunner Process, DotVerPaths Paths) CreateUnix(TestSandbox sandbox, params string[] releases) =>
+        CreatePlatform(sandbox, releases);
 
     private static string UnixSdkRelease(string? publishedHash) => FakeDotnetFeed.SdkReleaseJson(
         "8.0.100", FakeDotnetFeed.FileJson("dotnet-sdk-linux-x64.tar.gz", "linux-x64", UnixSdkUrl, publishedHash));
@@ -272,15 +260,6 @@ public sealed class InstallServiceTests
         var plan = await service.ResolveInstallPlanAsync("8.0", CancellationToken.None);
 
         Assert.Equal("8.0.100", plan.ResolvedVersion);
-    }
-
-    private static string PlantPwsh(TestSandbox sandbox, TestEnvironmentContext environment)
-    {
-        var tools = sandbox.CreateDirectory("tools");
-        var pwsh = Path.Combine(tools, "pwsh.exe");
-        File.WriteAllText(pwsh, string.Empty);
-        environment.SetUserEnvironmentVariable("PATH", tools);
-        return pwsh;
     }
 
     private sealed class FakeHttpResourceClient(string payload, bool allowDownloads = false) : IHttpResourceClient

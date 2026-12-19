@@ -171,4 +171,26 @@ public sealed class SelectionServiceTests
         Assert.Equal("selected", trace.Steps[2].Outcome);
         await Assert.ThrowsAsync<InvalidOperationException>(() => selectionService.ResolveAsync(CancellationToken.None));
     }
+
+    [Fact]
+    public async Task Explain_RejectsMultiSdkRootForPersistedAndEnvSelection_WhileAllowingGlobalJson()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var shared = sandbox.CreateSdkInstall("8.0.412", isManaged: false, rootName: "shared-dotnet");
+        sandbox.CreateSdkInstall("9.0.100", isManaged: false, rootName: "shared-dotnet");
+        File.WriteAllText(Path.Combine(sandbox.Root, "global.json"), """{"sdk":{"version":"8.0.412"}}""");
+        var environment = sandbox.CreateEnvironment();
+        environment.SetUserEnvironmentVariable("DOTVER_VERSION", "9.0.100");
+        var config = new InMemoryConfigStore(new DotVerConfig("8.0.412", "9.0.100", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), [shared.HostRoot]));
+        var inventory = new InventoryService(DotVerPaths.From(environment), environment, config);
+        var selectionService = new SelectionService(inventory, config, new GlobalJsonService(), new VersionResolver(environment), environment);
+
+        var trace = await selectionService.ExplainAsync(CancellationToken.None);
+
+        Assert.NotNull(trace.Error);
+        Assert.Equal(SelectionOutcomes.Error, trace.Steps[0].Outcome);
+        Assert.Equal(SelectionOutcomes.Selected, trace.Steps[1].Outcome);
+        Assert.Equal(SelectionOutcomes.Unmatched, trace.Steps[2].Outcome);
+        Assert.Equal(SelectionOutcomes.Unmatched, trace.Steps[3].Outcome);
+    }
 }

@@ -15,6 +15,7 @@ namespace DotVer.Infrastructure;
 public sealed class HttpResourceClient : IHttpResourceClient
 {
     public const long DefaultMaxResponseBytes = 16 * 1024 * 1024;
+    public static readonly TimeSpan DefaultReadIdleTimeout = TimeSpan.FromSeconds(60);
 
     private const int MaxRedirects = 5;
 
@@ -31,17 +32,20 @@ public sealed class HttpResourceClient : IHttpResourceClient
     private readonly long _maxResponseBytes;
     private readonly IDownloadSources? _sources;
     private readonly IReadOnlyCollection<string> _baseAllowedHosts;
+    private readonly TimeSpan _readIdleTimeout;
 
     public HttpResourceClient(
         HttpClient httpClient,
         long maxResponseBytes = DefaultMaxResponseBytes,
         IDownloadSources? sources = null,
-        IReadOnlyCollection<string>? allowedHosts = null)
+        IReadOnlyCollection<string>? allowedHosts = null,
+        TimeSpan? readIdleTimeout = null)
     {
         _httpClient = httpClient;
         _maxResponseBytes = maxResponseBytes;
         _sources = sources;
         _baseAllowedHosts = allowedHosts ?? AllowedHosts;
+        _readIdleTimeout = readIdleTimeout is { } timeout && timeout > TimeSpan.Zero ? timeout : DefaultReadIdleTimeout;
         _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("dotver", "1.0.0"));
     }
 
@@ -82,7 +86,7 @@ public sealed class HttpResourceClient : IHttpResourceClient
         await using var file = new FileStream(destinationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16, useAsync: true);
         var chunk = new byte[1 << 16];
         int read;
-        while ((read = await stream.ReadAsync(chunk, cancellationToken).ConfigureAwait(false)) > 0)
+        while ((read = await ReadChunkAsync(stream, chunk.AsMemory(), cancellationToken).ConfigureAwait(false)) > 0)
         {
             total += read;
             if (total > maxBytes)
@@ -157,7 +161,7 @@ public sealed class HttpResourceClient : IHttpResourceClient
         using var buffer = new MemoryStream();
         var chunk = new byte[81920];
         int read;
-        while ((read = await stream.ReadAsync(chunk, cancellationToken).ConfigureAwait(false)) > 0)
+        while ((read = await ReadChunkAsync(stream, chunk.AsMemory(), cancellationToken).ConfigureAwait(false)) > 0)
         {
             if (buffer.Length + read > _maxResponseBytes)
             {
@@ -168,6 +172,20 @@ public sealed class HttpResourceClient : IHttpResourceClient
         }
 
         return buffer.ToArray();
+    }
+
+    private async ValueTask<int> ReadChunkAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(_readIdleTimeout);
+        try
+        {
+            return await stream.ReadAsync(buffer, timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new HttpRequestException($"The download stalled for more than {_readIdleTimeout.TotalSeconds:0.#} seconds and was aborted.");
+        }
     }
 
     private static bool IsRedirect(HttpStatusCode status) =>

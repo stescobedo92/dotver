@@ -17,3 +17,11 @@ updates:
     groups:
       nuget:
         patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /packaging/npm
+    schedule:
+      interval: monthly
+    groups:
+      npm:
+        patterns: ["*"]

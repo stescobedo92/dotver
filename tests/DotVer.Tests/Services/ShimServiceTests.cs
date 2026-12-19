@@ -245,4 +245,45 @@ public sealed class ShimServiceTests
         Assert.Contains("dotver.sh", File.ReadAllText(Path.Combine(environment.HomeDirectory, ".zshrc")), StringComparison.OrdinalIgnoreCase);
         Assert.Contains("dotver.fish", File.ReadAllText(Path.Combine(environment.HomeDirectory, ".config", "fish", "config.fish")), StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public async Task Install_ReplacesPlantedSymlinkInsteadOfFollowingIt()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        Directory.CreateDirectory(paths.Env);
+        var victim = Path.Combine(sandbox.CreateDirectory("victim"), "bashrc");
+        File.WriteAllText(victim, "intact");
+        var planted = Path.Combine(paths.Env, "dotver.sh");
+        if (!SymlinkSupport.TryCreateFile(planted, victim))
+        {
+            return; // symlink creation needs a privilege this runner lacks
+        }
+
+        await new ShimService(paths, environment).InstallAsync(CancellationToken.None);
+
+        Assert.Equal("intact", File.ReadAllText(victim));
+        Assert.Null(new FileInfo(planted).LinkTarget);
+        Assert.Contains(paths.Shims.Replace("\\", "\\\\", StringComparison.Ordinal), File.ReadAllText(planted), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Install_RefusesSymlinkedEnvDirectory()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        Directory.CreateDirectory(paths.Home);
+        var outside = sandbox.CreateDirectory("outside");
+        if (!SymlinkSupport.TryCreateDirectory(paths.Env, outside))
+        {
+            return; // symlink creation needs a privilege this runner lacks
+        }
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => new ShimService(paths, environment).InstallAsync(CancellationToken.None));
+
+        Assert.Empty(Directory.EnumerateFileSystemEntries(outside));
+    }
 }

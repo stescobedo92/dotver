@@ -8,7 +8,6 @@ public sealed partial class InstallService : IInstallService
     private readonly DotVerPaths _paths;
     private readonly IEnvironmentContext _environment;
     private readonly IHttpResourceClient _httpResourceClient;
-    private readonly IProcessRunner _processRunner;
     private readonly IInventoryService _inventoryService;
     private readonly IDownloadSources? _downloadSources;
     private readonly IReleaseCatalog _catalog;
@@ -22,10 +21,10 @@ public sealed partial class InstallService : IInstallService
         IDownloadSources? downloadSources = null,
         IReleaseCatalog? catalog = null)
     {
+        ArgumentNullException.ThrowIfNull(processRunner);
         _paths = paths;
         _environment = environment;
         _httpResourceClient = httpResourceClient;
-        _processRunner = processRunner;
         _inventoryService = inventoryService;
         _downloadSources = downloadSources;
         _catalog = catalog ?? new ReleaseCatalog(httpResourceClient, downloadSources);
@@ -249,117 +248,16 @@ public sealed partial class InstallService : IInstallService
         CancellationToken cancellationToken)
     {
         // Never extract through a pre-planted link/junction in the target leaf.
-        if (Directory.Exists(installRoot) && (File.GetAttributes(installRoot) & FileAttributes.ReparsePoint) != 0)
+        var rootInfo = new DirectoryInfo(Path.TrimEndingDirectorySeparator(installRoot));
+        if (rootInfo.LinkTarget is not null || (rootInfo.Exists && (rootInfo.Attributes & FileAttributes.ReparsePoint) != 0))
         {
             throw new InvalidOperationException($"Refusing to install into a symlinked directory: '{TerminalText.Sanitize(installRoot)}'.");
         }
 
-        if (!_environment.IsWindows)
-        {
-            // No remote script on Linux/macOS: dotnet-install.sh carries no
-            // signature dotver could check (Windows has Authenticode), and it
-            // downloads the payload without verifying it. The archive is fetched
-            // here instead and extracted only after its SHA-512 matches the
-            // release metadata.
-            await InstallFromReleaseArchiveAsync(version, channel, runtime, architecture, installRoot, cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        Directory.CreateDirectory(_paths.Scripts);
-        Directory.CreateDirectory(installRoot);
-        var sources = await ResolveSourcesAsync(cancellationToken).ConfigureAwait(false);
-
-        var scriptPath = Path.Combine(_paths.Scripts, "dotnet-install.ps1");
-        await _httpResourceClient.DownloadFileAsync(sources.PowerShellInstallScriptUrl, scriptPath, cancellationToken).ConfigureAwait(false);
-
-        // Never resolve pwsh through the current directory (may be an untrusted repo).
-        var powerShell = ExecutableLocator.FindOnPath(_environment, "pwsh.exe")
-            ?? throw new InvalidOperationException("Could not find pwsh.exe on PATH (the current directory is intentionally excluded).");
-
-        // TLS authenticates the CDN; Authenticode authenticates the publisher.
-        await VerifyAuthenticodeSignatureAsync(powerShell, scriptPath, cancellationToken).ConfigureAwait(false);
-
-        var args = new List<string> { "-NoProfile", "-File", scriptPath, "-InstallDir", installRoot, "-NoPath" };
-        if (version is not null)
-        {
-            args.AddRange(["-Version", version]);
-        }
-        else
-        {
-            args.AddRange(["-Channel", channel!]);
-        }
-
-        if (runtime is not null)
-        {
-            args.AddRange(["-Runtime", runtime]);
-        }
-
-        if (architecture is not null)
-        {
-            args.AddRange(["-Architecture", architecture]);
-        }
-
-        // The home directory, not the caller's: the current directory may be a
-        // cloned repository and the script resolves relative things against it.
-        var result = await _processRunner.RunAsync(
-            new ProcessSpec(powerShell, args, WorkingDirectory: _environment.HomeDirectory),
-            cancellationToken).ConfigureAwait(false);
-        if (result.ExitCode != 0)
-        {
-            throw new InvalidOperationException(DescribeScriptFailure(result.StandardError));
-        }
-    }
-
-    // The script's stderr is remote-influenced text on its way to the terminal:
-    // no control characters, and only the tail (where the reason is).
-    private static string DescribeScriptFailure(string standardError)
-    {
-        const int maxLength = 2000;
-        var text = TerminalText.Sanitize(standardError).Trim();
-        if (text.Length == 0)
-        {
-            return "The install script failed without an error message.";
-        }
-
-        return text.Length <= maxLength ? text : "[...] " + text[^maxLength..];
-    }
-
-    // Runs under -Command with the script path supplied through the environment,
-    // so no quoting rule of PowerShell can be confused by the path itself.
-    private const string AuthenticodeCheck =
-        "$ErrorActionPreference = 'Stop'; " +
-        "$signature = Get-AuthenticodeSignature -LiteralPath $env:DOTVER_SCRIPT; " +
-        "if ($signature.Status -ne 'Valid') { Write-Error ('Signature status: ' + $signature.Status); exit 1 }; " +
-        "if ($signature.SignerCertificate.Subject -notmatch '(^|, )CN=Microsoft Corporation(,|$)') { Write-Error ('Unexpected signer: ' + $signature.SignerCertificate.Subject); exit 2 }; " +
-        "exit 0";
-
-    private async Task VerifyAuthenticodeSignatureAsync(string powerShell, string scriptPath, CancellationToken cancellationToken)
-    {
-        var spec = new ProcessSpec(
-            powerShell,
-            ["-NoProfile", "-NonInteractive", "-Command", AuthenticodeCheck],
-            WorkingDirectory: _environment.HomeDirectory,
-            EnvironmentVariables: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { ["DOTVER_SCRIPT"] = scriptPath });
-
-        var result = await _processRunner.RunAsync(spec, cancellationToken).ConfigureAwait(false);
-        if (result.ExitCode == 0)
-        {
-            return;
-        }
-
-        // Do not leave an unverified script lying around in the cache.
-        try
-        {
-            File.Delete(scriptPath);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            // Best effort cleanup; the refusal below is what matters.
-        }
-
-        throw new InvalidOperationException(
-            "Refusing to run dotnet-install.ps1: its Authenticode signature is missing, invalid or not issued to Microsoft Corporation. " +
-            TerminalText.Sanitize(result.StandardError.Trim()));
+        // Every platform installs directly from the official release archive
+        // (.zip on Windows, .tar.gz on Unix) after verifying its SHA-512 against
+        // release metadata, avoiding remote script execution entirely.
+        await InstallFromReleaseArchiveAsync(version, channel, runtime, architecture, installRoot, cancellationToken).ConfigureAwait(false);
     }
 
     private string ManagedLeaf(string version, string architecture) =>

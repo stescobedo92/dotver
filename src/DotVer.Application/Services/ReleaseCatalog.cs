@@ -17,11 +17,16 @@ public sealed record RuntimeRelease(string Version, IReadOnlyList<SdkDownloadSer
 /// True only when the user chose to trust a mirror's own metadata: the SHA-512
 /// values then vouch for nothing beyond the transfer.
 /// </param>
+/// <param name="WindowsDesktopRuntimeList">Microsoft.WindowsDesktop.App runtime releases, newest first.</param>
 public sealed record ChannelCatalog(
     IReadOnlyDictionary<string, IReadOnlyList<SdkDownloadService.ArchiveFile>> Sdks,
     IReadOnlyList<RuntimeRelease> DotnetRuntimes,
     IReadOnlyList<RuntimeRelease> AspNetCoreRuntimes,
-    bool HashesFromMirror = false);
+    bool HashesFromMirror = false,
+    IReadOnlyList<RuntimeRelease>? WindowsDesktopRuntimeList = null)
+{
+    public IReadOnlyList<RuntimeRelease> WindowsDesktopRuntimes => WindowsDesktopRuntimeList ?? [];
+}
 
 public interface IReleaseCatalog
 {
@@ -124,7 +129,8 @@ public sealed class ReleaseCatalog : IReleaseCatalog
             sdks,
             AnchorRuntimes(mirror.DotnetRuntimes, official.DotnetRuntimes),
             AnchorRuntimes(mirror.AspNetCoreRuntimes, official.AspNetCoreRuntimes),
-            HashesFromMirror: false);
+            HashesFromMirror: false,
+            WindowsDesktopRuntimeList: AnchorRuntimes(mirror.WindowsDesktopRuntimes, official.WindowsDesktopRuntimes));
     }
 
     private static List<RuntimeRelease> AnchorRuntimes(IReadOnlyList<RuntimeRelease> mirror, IReadOnlyList<RuntimeRelease> official) =>
@@ -234,6 +240,7 @@ public sealed class ReleaseCatalog : IReleaseCatalog
         var sdks = new Dictionary<string, IReadOnlyList<SdkDownloadService.ArchiveFile>>(StringComparer.OrdinalIgnoreCase);
         var dotnetRuntimes = new List<RuntimeRelease>();
         var aspNetCoreRuntimes = new List<RuntimeRelease>();
+        var windowsDesktopRuntimes = new List<RuntimeRelease>();
         using (document)
         {
             if (document.RootElement.ValueKind != JsonValueKind.Object ||
@@ -278,10 +285,11 @@ public sealed class ReleaseCatalog : IReleaseCatalog
 
                 AddRuntime(dotnetRuntimes, release, "runtime");
                 AddRuntime(aspNetCoreRuntimes, release, "aspnetcore-runtime");
+                AddRuntime(windowsDesktopRuntimes, release, "windowsdesktop");
             }
         }
 
-        return new ChannelCatalog(sdks, dotnetRuntimes, aspNetCoreRuntimes);
+        return new ChannelCatalog(sdks, dotnetRuntimes, aspNetCoreRuntimes, WindowsDesktopRuntimeList: windowsDesktopRuntimes);
     }
 
     private static void AddSdk(Dictionary<string, IReadOnlyList<SdkDownloadService.ArchiveFile>> result, JsonElement sdk)

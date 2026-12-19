@@ -15,6 +15,9 @@ internal sealed class SelfUpdateSettings : JsonSettings
 
     [CommandOption("--allow-unofficial-source")]
     public bool AllowUnofficialSource { get; init; }
+
+    [CommandOption("--require-attestation")]
+    public bool RequireAttestation { get; init; }
 }
 
 internal sealed class SelfUninstallSettings : JsonSettings
@@ -61,7 +64,11 @@ internal sealed class SelfUpdateCommand : AsyncCommandBase<SelfUpdateSettings>
             return 0;
         }
 
-        var outcome = await _selfUpdate.UpdateAsync(settings.Version, settings.AllowUnofficialSource, cancellation.Token).ConfigureAwait(false);
+        var outcome = await _selfUpdate.UpdateAsync(
+            settings.Version,
+            settings.AllowUnofficialSource,
+            settings.RequireAttestation,
+            cancellation.Token).ConfigureAwait(false);
         if (settings.Json)
         {
             global::System.Console.Out.WriteLine(JsonReports.ForSelfUpdate(outcome));

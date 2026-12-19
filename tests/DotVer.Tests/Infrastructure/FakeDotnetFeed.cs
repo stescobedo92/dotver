@@ -86,6 +86,31 @@ internal sealed class FakeDotnetFeed : IHttpResourceClient
         ("dotnet", "host"),
         ($"shared/{framework}/{version}/{framework}.dll", "runtime"));
 
+    /// <summary>A zip with the layout of an official Windows SDK archive.</summary>
+    public static byte[] SdkZip(string version) => Zip(
+        ("dotnet.exe", "host"),
+        ($"sdk/{version}/dotnet.dll", "sdk"));
+
+    /// <summary>A zip with the layout of an official Windows runtime archive (no root dotnet.exe).</summary>
+    public static byte[] RuntimeZip(string framework, string version) => Zip(
+        ($"shared/{framework}/{version}/{framework}.deps.json", "{}"));
+
+    private static byte[] Zip(params (string Name, string Content)[] entries)
+    {
+        using var buffer = new MemoryStream();
+        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach (var (name, content) in entries)
+            {
+                var entry = zip.CreateEntry(name);
+                using var writer = new StreamWriter(entry.Open());
+                writer.Write(content);
+            }
+        }
+
+        return buffer.ToArray();
+    }
+
     private static byte[] TarGz(params (string Name, string Content)[] entries)
     {
         using var buffer = new MemoryStream();

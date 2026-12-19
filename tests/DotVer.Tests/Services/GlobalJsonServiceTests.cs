@@ -324,4 +324,24 @@ public sealed class GlobalJsonServiceTests
         Assert.NotNull(request);
         Assert.Equal("8.0.412", request!.Version.Raw);
     }
+
+    [Fact]
+    public void WritePin_RefusesSymlinkedProjectDirectory()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var victim = sandbox.CreateDirectory("victim-dir");
+        var link = Path.Combine(sandbox.Root, "linked-repo");
+        if (!SymlinkSupport.TryCreateDirectory(link, victim))
+        {
+            return; // symlink creation needs a privilege this runner lacks
+        }
+
+        var service = new GlobalJsonService();
+
+        var ex = Assert.Throws<InvalidOperationException>(
+            () => service.WritePin(link, SdkVersion.Parse("8.0.412"), null));
+
+        Assert.Contains("symbolic link", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(File.Exists(Path.Combine(victim, "global.json")));
+    }
 }

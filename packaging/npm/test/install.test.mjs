@@ -35,6 +35,14 @@ before(async () => {
         response.writeHead(302, { location: "https://127.0.0.1:9/asset" });
         response.end();
         return;
+      case "/oversized":
+        response.writeHead(200);
+        response.end(Buffer.alloc(64, 0x61));
+        return;
+      case "/stalled":
+        response.writeHead(200);
+        response.write(Buffer.from("part"));
+        return;
       default:
         response.writeHead(404);
         response.end();
@@ -45,6 +53,7 @@ before(async () => {
 });
 
 after(() => {
+  server.closeAllConnections?.();
   server.close();
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
@@ -145,4 +154,26 @@ test("postinstall fails on a platform without a published binary", () => {
   // Exiting 0 would leave a package whose launcher can only ever fail.
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /unsupported platform/i);
+});
+
+test("aborts downloads exceeding maxBytes and leaves no partial file", async () => {
+  const destination = destinationIn("oversized");
+
+  await assert.rejects(
+    downloadVerified(options({ url: `${baseUrl}/oversized`, destination, expectedSha256: sha256, maxBytes: 16 })),
+    /maximum allowed size/i);
+
+  assert.equal(fs.existsSync(destination), false);
+  assert.deepEqual(fs.readdirSync(path.dirname(destination)), []);
+});
+
+test("aborts stalled downloads past timeoutMs and leaves no partial file", async () => {
+  const destination = destinationIn("stalled");
+
+  await assert.rejects(
+    downloadVerified(options({ url: `${baseUrl}/stalled`, destination, expectedSha256: sha256, timeoutMs: 80 })),
+    /timed out/i);
+
+  assert.equal(fs.existsSync(destination), false);
+  assert.deepEqual(fs.readdirSync(path.dirname(destination)), []);
 });

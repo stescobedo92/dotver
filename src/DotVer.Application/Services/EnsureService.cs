@@ -28,11 +28,15 @@ public sealed class EnsureService : IEnsureService
     {
         var startDirectory = string.IsNullOrWhiteSpace(directory)
             ? _environment.CurrentDirectory
-            : Path.GetFullPath(directory);
+            : Path.GetFullPath(directory, _environment.CurrentDirectory);
         if (!Directory.Exists(startDirectory))
         {
             throw new InvalidOperationException($"Directory '{startDirectory}' does not exist.");
         }
+
+        GlobalJsonService.EnsureNoLinkedDirectories(
+            startDirectory,
+            string.IsNullOrWhiteSpace(directory) ? null : _environment.CurrentDirectory);
 
         var request = _globalJsonService.TryFind(startDirectory)
             ?? throw new InvalidOperationException(

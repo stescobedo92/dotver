@@ -109,4 +109,25 @@ public sealed class HookRunnerTests
         Assert.Equal(3, result.ExitCode);
         Assert.Contains("boom", result.Output, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task Run_WhenDotVerHomeIsWritableByOthers_RefusesToRunHook()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var sdk = sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        environment.SharedLocations.Add(paths.Home);
+        var hook = Path.Combine(Directory.CreateDirectory(Path.Combine(paths.Home, "hooks")).FullName, "post-install");
+        File.WriteAllText(hook, "#!/bin/sh\necho owned\n");
+        var runner = new FakeProcessRunner();
+        var hooks = new HookRunner(paths, environment, runner);
+
+        var result = await hooks.RunAsync("post-install", sdk, CancellationToken.None);
+
+        Assert.Empty(runner.Invocations);
+        Assert.True(result.Ran);
+        Assert.Equal(126, result.ExitCode);
+        Assert.Contains("other users", result.Output, StringComparison.Ordinal);
+    }
 }

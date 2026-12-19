@@ -177,4 +177,24 @@ public sealed class StateServiceTests
         var config = await configStore.LoadAsync(CancellationToken.None);
         Assert.Empty(config.RegisteredRoots);
     }
+
+    [Fact]
+    public async Task SetCurrentAndDefault_RefuseMultiSdkRootThatCannotBeUsedDirectly()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var shared = sandbox.CreateSdkInstall("8.0.412", isManaged: false, rootName: "shared-dotnet");
+        sandbox.CreateSdkInstall("9.0.100", isManaged: false, rootName: "shared-dotnet");
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        var configStore = new InMemoryConfigStore(new DotVerConfig(null, null, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), [shared.HostRoot]));
+        var inventory = new InventoryService(paths, environment, configStore);
+        var stateService = new StateService(configStore, new VersionResolver(environment), inventory, paths, environment);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => stateService.SetCurrentAsync("8.0.412", CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => stateService.SetDefaultAsync("9.0.100", CancellationToken.None));
+
+        var saved = await configStore.LoadAsync(CancellationToken.None);
+        Assert.Null(saved.CurrentVersion);
+        Assert.Null(saved.DefaultVersion);
+    }
 }

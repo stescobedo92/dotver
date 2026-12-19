@@ -36,14 +36,21 @@ public sealed class IdeSettingsService : IIdeSettingsService
 
     private static readonly string[] Keys = ["dotnet.dotnetPath", "omnisharp.dotnetPath"];
 
-    public IdeSettingsResult WriteVsCode(string projectDirectory, SdkInstallation sdk)
+    public IdeSettingsResult WriteVsCode(string projectDirectory, SdkInstallation sdk) =>
+        WriteVsCode(projectDirectory, sdk, anchorDirectory: null);
+
+    public IdeSettingsResult WriteVsCode(string projectDirectory, SdkInstallation sdk, string? anchorDirectory)
     {
         ArgumentNullException.ThrowIfNull(sdk);
-        var directory = Path.GetFullPath(projectDirectory);
+        var directory = anchorDirectory is null
+            ? Path.GetFullPath(projectDirectory)
+            : Path.GetFullPath(projectDirectory, anchorDirectory);
         if (!Directory.Exists(directory))
         {
             throw new InvalidOperationException($"Directory '{TerminalText.Sanitize(directory)}' does not exist.");
         }
+
+        GlobalJsonService.EnsureNoLinkedDirectories(directory, anchorDirectory);
 
         var vscodeDirectory = Path.Combine(directory, ".vscode");
         var target = Path.Combine(vscodeDirectory, "settings.json");

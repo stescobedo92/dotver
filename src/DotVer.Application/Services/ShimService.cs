@@ -17,11 +17,17 @@ public sealed class ShimService : IShimService
     {
         cancellationToken.ThrowIfCancellationRequested();
 
+        EnsureDirectoryNotLinked(_paths.Home);
+        EnsureDirectoryNotLinked(_paths.Shims);
+        EnsureDirectoryNotLinked(_paths.Env);
+
         Directory.CreateDirectory(_paths.Shims);
         Directory.CreateDirectory(_paths.Env);
-        if (!File.Exists(_paths.HomeMarker))
+        if (new FileInfo(_paths.HomeMarker) is not { Exists: true, LinkTarget: null })
         {
-            File.WriteAllText(_paths.HomeMarker, "This directory is managed by dotver. `dotver self-uninstall` removes what dotver created in it." + Environment.NewLine);
+            GlobalJsonService.WriteAtomically(
+                _paths.HomeMarker,
+                "This directory is managed by dotver. `dotver self-uninstall` removes what dotver created in it." + Environment.NewLine);
         }
 
         var files = new List<string>();
@@ -170,29 +176,44 @@ public sealed class ShimService : IShimService
 
     private string WriteExecutableFile(string name, string content)
     {
-        var path = WriteFile(name, content);
-        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
-        {
-            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                                       UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
-                                       UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
-        }
-
+        var path = Path.Combine(_paths.Shims, name);
+        UnixFileMode? mode = !OperatingSystem.IsWindows()
+            ? UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+              UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+              UnixFileMode.OtherRead | UnixFileMode.OtherExecute
+            : null;
+        WriteTextIfChanged(path, content, mode);
         return path;
     }
 
-    private static void WriteTextIfChanged(string path, string content)
+    private static void WriteTextIfChanged(string path, string content, UnixFileMode? explicitUnixMode = null)
     {
-        if (File.Exists(path))
+        if (new FileInfo(path) is { Exists: true, LinkTarget: null })
         {
             var existing = File.ReadAllText(path);
             if (string.Equals(existing, content, StringComparison.Ordinal))
             {
+                if (explicitUnixMode is not null && !OperatingSystem.IsWindows() &&
+                    File.GetUnixFileMode(path) != explicitUnixMode.Value)
+                {
+                    File.SetUnixFileMode(path, explicitUnixMode.Value);
+                }
+
                 return;
             }
         }
 
-        File.WriteAllText(path, content);
+        GlobalJsonService.WriteAtomically(path, content, explicitUnixMode);
+    }
+
+    private static void EnsureDirectoryNotLinked(string path)
+    {
+        var info = new DirectoryInfo(Path.TrimEndingDirectorySeparator(path));
+        if (info.LinkTarget is not null || (info.Exists && (info.Attributes & FileAttributes.ReparsePoint) != 0))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to write shims through symbolic link or junction '{TerminalText.Sanitize(path)}'.");
+        }
     }
 
     private ShimLauncher BuildLauncher()

@@ -44,6 +44,7 @@ public sealed class ExecService : IExecService
         }
 
         var sdk = await ResolveSdkAsync(token, cancellationToken).ConfigureAwait(false);
+        VersionResolver.EnsureDirectlySelectable(sdk);
         var fileName = ResolveFileName(command[0], sdk);
         if (_environment.IsWindows && BatchFileArguments.IsBatchFile(fileName))
         {
@@ -54,7 +55,7 @@ public sealed class ExecService : IExecService
             {
                 throw new InvalidOperationException(
                     $"Refusing to run the batch file '{Sanitize(fileName)}' with '{Sanitize(offending)}': Windows starts .cmd/.bat files through cmd.exe, " +
-                    "which interprets & | < > ^ % and \" as syntax, not as data. Call the underlying executable, or a script that does not take this value as an argument.");
+                    "which interprets & | < > ^ % ! and \" as syntax, not as data. Call the underlying executable, or a script that does not take this value as an argument.");
             }
         }
 

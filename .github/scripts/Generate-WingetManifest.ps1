@@ -13,6 +13,18 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+    throw "Version must be valid SemVer (e.g. 1.2.3 or 1.2.3-rc.1)."
+}
+
+if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+    throw "Repository must look like owner/repo."
+}
+
+if ($PackageIdentifier -notmatch '^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$') {
+    throw "PackageIdentifier must look like Publisher.Package."
+}
+
 if ($InstallerSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
     throw "InstallerSha256 must be 64 hexadecimal characters."
 }

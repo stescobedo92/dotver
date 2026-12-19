@@ -2,8 +2,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import https from "node:https";
 import path from "node:path";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+const defaultTimeoutMs = 60_000;
+const defaultMaxBytes = 256 * 1024 * 1024;
 
 // Only what the release actually publishes. Returning a binary of another
 // architecture would install a package whose launcher can only fail.
@@ -41,7 +45,9 @@ export async function downloadVerified({
   expectedSha256,
   get = https.get,
   allowedProtocols = ["https:"],
-  maxRedirects = 5
+  maxRedirects = 5,
+  timeoutMs = defaultTimeoutMs,
+  maxBytes = defaultMaxBytes
 }) {
   let current = new URL(url);
   for (let hop = 0; ; hop++) {
@@ -49,7 +55,7 @@ export async function downloadVerified({
       throw new Error(`dotver: refusing to download from ${current} (protocol not allowed).`);
     }
 
-    const response = await request(get, current);
+    const response = await request(get, current, timeoutMs);
     if (redirectStatuses.has(response.statusCode)) {
       response.resume();
       if (hop >= maxRedirects) {
@@ -70,33 +76,46 @@ export async function downloadVerified({
       throw new Error(`dotver: download failed: ${response.statusCode} ${response.statusMessage ?? ""}`.trim());
     }
 
-    await writeVerified(response, destination, expectedSha256);
+    await writeVerified(response, destination, expectedSha256, { timeoutMs, maxBytes });
     return;
   }
 }
 
-function request(get, url) {
+function request(get, url, timeoutMs) {
   return new Promise((resolve, reject) => {
     const outgoing = get(url, resolve);
+    outgoing.setTimeout?.(timeoutMs, () => {
+      outgoing.destroy(new Error(`dotver: request timed out while downloading ${url}.`));
+    });
     outgoing.on("error", reject);
   });
 }
 
-async function writeVerified(response, destination, expectedSha256) {
+async function writeVerified(response, destination, expectedSha256, { timeoutMs, maxBytes }) {
   // Hash while streaming into a temp file next to the destination, then
   // rename: the final path only ever holds a verified binary.
   const suffix = `${process.pid}.${crypto.randomBytes(4).toString("hex")}.partial`;
   const temp = path.join(path.dirname(destination), `.${path.basename(destination)}.${suffix}`);
   const hash = crypto.createHash("sha256");
+  let received = 0;
+  response.setTimeout?.(timeoutMs, () => {
+    response.destroy(new Error("dotver: download stalled and timed out."));
+  });
+  const meterAndHash = new Transform({
+    transform(chunk, _encoding, callback) {
+      received += chunk.length;
+      if (received > maxBytes) {
+        callback(new Error(`dotver: download exceeds maximum allowed size (${maxBytes} bytes).`));
+        return;
+      }
+
+      hash.update(chunk);
+      callback(null, chunk);
+    }
+  });
   const file = fs.createWriteStream(temp, { flags: "wx" });
   try {
-    await new Promise((resolve, reject) => {
-      response.on("data", chunk => hash.update(chunk));
-      response.on("error", reject);
-      file.on("error", reject);
-      file.on("finish", resolve);
-      response.pipe(file);
-    });
+    await pipeline(response, meterAndHash, file);
 
     const actual = hash.digest("hex");
     if (actual !== expectedSha256.toLowerCase()) {

@@ -61,13 +61,24 @@ public sealed class SelectionService : ISelectionService
                 ? installations
                     .Where(sdk => string.Equals(sdk.Version.Raw, token, StringComparison.OrdinalIgnoreCase))
                     .OrderBy(sdk => Architectures.MatchesHost(sdk.Architecture, hostArchitecture) ? 0 : 1)
+                    .ThenByDescending(static sdk => sdk.CanBeUsedDirectly)
                     .FirstOrDefault()
                 : null;
 
-            if (overridden is not null)
+            if (overridden is { CanBeUsedDirectly: true })
             {
                 winner = new SdkSelection(overridden, $"Selected by DOTVER_VERSION ({overridden.Version.Raw})", false);
                 steps.Add(new SelectionStep("DOTVER_VERSION", token, SelectionOutcomes.Selected, $"Exact installed version at {overridden.HostRoot}.", Winner: true));
+            }
+            else if (overridden is not null)
+            {
+                error = $"DOTVER_VERSION is set to '{token}', which lives in a shared multi-SDK root ('{TerminalText.Sanitize(overridden.HostRoot)}') and cannot be selected directly without global.json. Install an isolated copy with 'dotver install {token}'.";
+                steps.Add(new SelectionStep(
+                    "DOTVER_VERSION",
+                    token,
+                    SelectionOutcomes.Error,
+                    "This SDK lives in a shared multi-SDK root and cannot be selected directly via DOTVER_VERSION.",
+                    Winner: false));
             }
             else
             {
@@ -180,6 +191,16 @@ public sealed class SelectionService : ISelectionService
         if (resolved is null)
         {
             return new SelectionStep(source, safeToken, SelectionOutcomes.Unmatched, $"'{safeToken}' does not resolve to an installed SDK (run 'dotver doctor').", Winner: false);
+        }
+
+        if (!resolved.CanBeUsedDirectly)
+        {
+            return new SelectionStep(
+                source,
+                safeToken,
+                SelectionOutcomes.Unmatched,
+                $"{resolved.Version.Raw} lives in a shared multi-SDK root ('{TerminalText.Sanitize(resolved.HostRoot)}') and cannot be selected directly without global.json.",
+                Winner: false);
         }
 
         if (!Architectures.MatchesHost(resolved.Architecture, hostArchitecture))

@@ -49,6 +49,12 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
 
         try
         {
+            var parent = Path.GetDirectoryName(candidate);
+            if (!string.IsNullOrEmpty(parent) && IsDirectoryLink(parent))
+            {
+                return new GlobalJsonReadResult(GlobalJsonReadStatus.Invalid, null);
+            }
+
             // Open without following links and validate the opened handle
             // itself (no check-then-open race): links and special files
             // (FIFO/device) are rejected instead of followed or blocked on.
@@ -339,6 +345,8 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
             throw new DirectoryNotFoundException($"Directory '{fullDirectory}' does not exist.");
         }
 
+        EnsureNoLinkedDirectories(fullDirectory);
+
         var target = Path.Combine(fullDirectory, "global.json");
         var existed = File.Exists(target);
         var root = existed ? ReadRootObject(target) : new JsonObject();
@@ -375,6 +383,7 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
     public GlobalJsonWriteResult ClearPin(string workingDirectory, bool allowParent = false)
     {
         var fullDirectory = Path.GetFullPath(workingDirectory);
+        EnsureNoLinkedDirectories(fullDirectory);
         var localTarget = Path.Combine(fullDirectory, "global.json");
         string target;
         if (File.Exists(localTarget))
@@ -394,6 +403,7 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
                 : $"No global.json in '{fullDirectory}'; the effective pin lives at '{parent}'. Re-run with --parent to modify that file.");
         }
 
+        EnsureNoLinkedDirectories(Path.GetDirectoryName(target)!);
         var root = ReadRootObject(target);
         if (root["sdk"] is not JsonObject sdk)
         {
@@ -465,6 +475,11 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
         var cursor = new DirectoryInfo(workingDirectory);
         while (cursor is not null)
         {
+            if (IsDirectoryLink(cursor.FullName))
+            {
+                return null;
+            }
+
             var candidate = Path.Combine(cursor.FullName, "global.json");
             if (File.Exists(candidate))
             {
@@ -475,6 +490,59 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
         }
 
         return null;
+    }
+
+    internal static bool IsDirectoryLink(string directoryPath)
+    {
+        try
+        {
+            var trimmed = Path.TrimEndingDirectorySeparator(directoryPath);
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                return false;
+            }
+
+            var info = new DirectoryInfo(trimmed);
+            return info.LinkTarget is not null || (info.Exists && (info.Attributes & FileAttributes.ReparsePoint) != 0);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    internal static void EnsureNoLinkedDirectories(string targetDirectory, string? anchorDirectory = null)
+    {
+        var fullTarget = Path.TrimEndingDirectorySeparator(Path.GetFullPath(targetDirectory));
+        if (IsDirectoryLink(fullTarget))
+        {
+            throw new InvalidOperationException(
+                $"'{TerminalText.Sanitize(fullTarget)}' is a symbolic link or junction; refusing to access files through it.");
+        }
+
+        if (string.IsNullOrWhiteSpace(anchorDirectory))
+        {
+            return;
+        }
+
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var fullAnchor = Path.TrimEndingDirectorySeparator(Path.GetFullPath(anchorDirectory));
+        if (!fullTarget.StartsWith(fullAnchor + Path.DirectorySeparatorChar, comparison))
+        {
+            return;
+        }
+
+        var current = fullTarget;
+        while (!string.IsNullOrEmpty(current) && !string.Equals(current, fullAnchor, comparison))
+        {
+            if (IsDirectoryLink(current))
+            {
+                throw new InvalidOperationException(
+                    $"'{TerminalText.Sanitize(current)}' is a symbolic link or junction; refusing to access files through it.");
+            }
+
+            current = Path.GetDirectoryName(current);
+        }
     }
 
     private static JsonObject ReadRootObject(string path)
@@ -516,15 +584,15 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
             ?? throw new InvalidOperationException($"'{path}' does not contain a JSON object; refusing to overwrite it.");
     }
 
-    internal static void WriteAtomically(string target, string content)
+    internal static void WriteAtomically(string target, string content, UnixFileMode? explicitUnixMode = null)
     {
         var directory = Path.GetDirectoryName(target)!;
         var temp = Path.Combine(directory, $".{Path.GetFileName(target)}.{Guid.NewGuid():N}.tmp");
 
         // A rewrite must not widen permissions: a 0600 settings file stays 0600
         // instead of falling back to the umask default of the new temp file.
-        UnixFileMode? mode = null;
-        if (!OperatingSystem.IsWindows() && new FileInfo(target) is { Exists: true, LinkTarget: null })
+        UnixFileMode? mode = explicitUnixMode;
+        if (mode is null && !OperatingSystem.IsWindows() && new FileInfo(target) is { Exists: true, LinkTarget: null })
         {
             mode = File.GetUnixFileMode(target);
         }
