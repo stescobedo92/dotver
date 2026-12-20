@@ -10,7 +10,7 @@ namespace DotVer.Application;
 public static class CompletionScripts
 {
     private const string Commands =
-        "dashboard home list ls current explain use local pin default alias unalias ensure sync install scan " +
+        "dashboard home version list ls current explain use local pin default alias unalias ensure sync install scan " +
         "audit outdated upgrade list-remote ls-remote uninstall doctor prune register-root exec each which shell env info tools workloads runtime config infer lock prompt init-ci mirror self-update self-uninstall completions deactivate";
 
     public static string Render(ShellKind shell) => Render(shell, useOnCd: false);

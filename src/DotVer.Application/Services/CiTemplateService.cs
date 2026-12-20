@@ -75,7 +75,7 @@ public sealed class CiTemplateService : ICiTemplateService
                   - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
                   - name: Setup .NET with dotver
-                    uses: stescobedo92/dotver@v0.6.0
+                    uses: stescobedo92/dotver@v0.6.1
                     env:
                       GH_TOKEN: ${{ github.token }}
                     with:

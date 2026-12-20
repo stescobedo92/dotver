@@ -14,7 +14,7 @@ public sealed class CiTemplateServiceTests
         var workflow = service.Generate(CiTemplateKind.GitHubActions, outputPath: null, includeAudit: true, force: false, writeFile: true);
         Assert.True(workflow.Written);
         Assert.True(File.Exists(workflow.FilePath));
-        Assert.Contains("uses: stescobedo92/dotver@v0.6.0", workflow.Content, StringComparison.Ordinal);
+        Assert.Contains("uses: stescobedo92/dotver@v0.6.1", workflow.Content, StringComparison.Ordinal);
         Assert.Contains("audit: \"true\"", workflow.Content, StringComparison.Ordinal);
 
         Assert.Throws<InvalidOperationException>(

@@ -1,6 +1,9 @@
 using DotVer.Application;
 using DotVer.Cli;
 using DotVer.Domain;
+using DotVer.Infrastructure;
+using Microsoft.Extensions.DependencyInjection;
+using Spectre.Console;
 using Spectre.Console.Testing;
 
 namespace DotVer.Tests;
@@ -58,5 +61,40 @@ public sealed class CliOutputTests
 
         // A path with [brackets] used to be parsed as markup and crash the command.
         Assert.Contains("[sdk]", console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CliApplication_HelpAndVersion_ExitZeroWithoutMarkupErrors()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var env = sandbox.CreateEnvironment();
+        env.ProductVersion = "0.6.1";
+
+        var (helpExit, helpOutput) = await RunCliAsync(env, "--help");
+        var (shortHelpExit, shortHelpOutput) = await RunCliAsync(env, "-h");
+        var (cmdVersionExit, cmdVersionOutput) = await RunCliAsync(env, "version");
+        var (cmdJsonExit, cmdJsonOutput) = await RunCliAsync(env, "version", "--json");
+
+        Assert.Equal(0, helpExit);
+        Assert.Equal(0, shortHelpExit);
+        Assert.Equal(0, cmdVersionExit);
+        Assert.Equal(0, cmdJsonExit);
+        Assert.Contains("--vscode", helpOutput, StringComparison.Ordinal);
+        Assert.Contains("--vscode", shortHelpOutput, StringComparison.Ordinal);
+        Assert.Contains("0.6.1", cmdVersionOutput, StringComparison.Ordinal);
+        Assert.Contains("\"version\":\"0.6.1\"", cmdJsonOutput, StringComparison.Ordinal);
+    }
+
+    private static async Task<(int ExitCode, string Output)> RunCliAsync(IEnvironmentContext environment, params string[] args)
+    {
+        var console = new TestConsole().Width(200);
+        var services = new ServiceCollection()
+            .AddDotVer()
+            .AddSingleton(environment)
+            .AddSingleton<IAnsiConsole>(console);
+        var app = CliApplication.Create(new TypeRegistrar(services), "0.6.1", console);
+
+        var exitCode = await app.RunAsync(args);
+        return (exitCode, console.Output);
     }
 }

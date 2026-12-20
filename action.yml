@@ -10,7 +10,7 @@ inputs:
     required: false
     default: ""
   dotver-version:
-    description: dotver GitHub release tag (e.g. v0.6.0) or "latest".
+    description: dotver GitHub release tag (e.g. v0.6.1) or "latest".
     required: false
     default: latest
   audit:

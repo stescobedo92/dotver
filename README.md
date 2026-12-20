@@ -13,7 +13,7 @@
 - Shims to intercept `dotnet --info`, `dotnet --list-sdks`, and `dotnet --version`, plus one-off runs with a specific SDK (`dotver exec`), matrix runs across SDKs (`dotver each`), pinned interactive shells (`dotver shell`), directory-change `DOTNET_ROOT` hooks (`completions --use-on-cd`), and lightweight prompt output (`dotver prompt`).
 - Global tools (`dotver tools`) and `.NET` workloads (`dotver workloads`) kept in sync across SDKs, plus a `post-install` hook.
 - Maintenance built in: update/EOL reporting (`outdated`/`upgrade`), security audits against the official release metadata (`audit`), health checks with repairs (`doctor --fix`), and workspace-aware disk cleanup (`prune --workspace`, `config add-workspace`).
-- IDE and CI integration: `env --vscode`, `env --github`, shell exports, `init-ci --github|--devcontainer`, and the composite GitHub Action (`stescobedo92/dotver@v0.6.0`).
+- IDE and CI integration: `env --vscode`, `env --github`, shell exports, `init-ci --github|--devcontainer`, and the composite GitHub Action (`stescobedo92/dotver@v0.6.1`).
 - Self-contained lifecycle: `self-update` from GitHub releases (checked against the release's `checksums.txt`; every binary also carries a build provenance attestation you can verify) and `self-uninstall`, which only removes what dotver created.
 - Scriptable output (`--json`, stable exit codes) and shell completions for PowerShell, bash, zsh, and fish.
 - Unit tests and pipelines for build/release.
@@ -24,6 +24,7 @@
 ```bash
 # Inventory and selection
 dotver                       # interactive dashboard (same as `dotver dashboard`)
+dotver version [--json]        # print dotver version (also `--version` / `-v`)
 dotver list [--managed-only] [--json]      # alias: ls
 dotver current [--json]
 dotver explain [--json]      # every step of the selection chain and why it won or lost
@@ -571,7 +572,7 @@ Example workflow using the official composite action ([action.yml](action.yml)):
 ```yaml
 - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 - name: Setup .NET with dotver
-  uses: stescobedo92/dotver@v0.6.0
+  uses: stescobedo92/dotver@v0.6.1
   env:
     GH_TOKEN: ${{ github.token }}
   with:

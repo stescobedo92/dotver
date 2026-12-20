@@ -40,9 +40,15 @@ internal sealed class DashboardCommand : AsyncCommandBase
 
     public override async Task<int> ExecuteAsync(CommandContext context)
     {
+        var isInteractive = Console.Profile.Capabilities.Interactive &&
+            (!ReferenceEquals(Console, AnsiConsole.Console) || (!global::System.Console.IsInputRedirected && !global::System.Console.IsOutputRedirected));
+
         while (true)
         {
-            Console.Clear();
+            if (isInteractive)
+            {
+                Console.Clear();
+            }
 
             var inventory = await _inventoryService.ScanAsync(CancellationToken.None).ConfigureAwait(false);
             var selection = await _selectionService.ResolveAsync(CancellationToken.None).ConfigureAwait(false);
@@ -65,6 +71,11 @@ internal sealed class DashboardCommand : AsyncCommandBase
             Console.Write(new Panel(summary).Header("Status").BorderColor(Color.Grey));
 
             RenderInventoryTable(inventory);
+
+            if (!isInteractive)
+            {
+                return 0;
+            }
 
             var action = Console.Prompt(
                 new SelectionPrompt<string>()

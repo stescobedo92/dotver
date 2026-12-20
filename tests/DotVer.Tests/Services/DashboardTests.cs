@@ -1,6 +1,7 @@
 using DotVer.Application;
 using DotVer.Cli;
 using DotVer.Domain;
+using Spectre.Console;
 using Spectre.Console.Testing;
 
 namespace DotVer.Tests;
@@ -11,6 +12,37 @@ public sealed class DashboardTests
     public async Task Dashboard_ExecutesDoctorAndExitsCleanly()
     {
         using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var console = new TestConsole().Width(200);
+        console.Interactive();
+        // Select "doctor" (index 6 in menu), press Enter for pause, then select "exit" (index 9).
+        PushSelection(console, 6);
+        console.Input.PushKey(ConsoleKey.Enter);
+        PushSelection(console, 9);
+
+        var command = CreateDashboardCommand(sandbox, console);
+        var exitCode = await command.ExecuteAsync(null!);
+
+        Assert.Equal(0, exitCode);
+        Assert.Contains("current-missing", console.Output, StringComparison.Ordinal);
+        Assert.Contains("Remaining issues", console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Dashboard_NonInteractive_RendersStatusAndExitsZeroWithoutInput()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var console = new TestConsole().Width(200);
+
+        var command = CreateDashboardCommand(sandbox, console);
+        var exitCode = await command.ExecuteAsync(null!);
+
+        Assert.Equal(0, exitCode);
+        Assert.Contains("Status", console.Output, StringComparison.Ordinal);
+        Assert.Contains("8.0.412", console.Output, StringComparison.Ordinal);
+    }
+
+    private static DashboardCommand CreateDashboardCommand(TestSandbox sandbox, IAnsiConsole console)
+    {
         sandbox.CreateSdkInstall("8.0.412", isManaged: true);
         var environment = sandbox.CreateEnvironment();
         var paths = DotVerPaths.From(environment);
@@ -33,19 +65,7 @@ public sealed class DashboardTests
         var doctor = new DoctorService(inventory, configStore, globalJson, new StubBootstrap(paths), paths, environment);
         var audit = new AuditService(inventory, new StubMetadataService());
 
-        var console = new TestConsole().Width(200);
-        console.Interactive();
-        // Select "doctor" (index 6 in menu), press Enter for pause, then select "exit" (index 9).
-        PushSelection(console, 6);
-        console.Input.PushKey(ConsoleKey.Enter);
-        PushSelection(console, 9);
-
-        var command = new DashboardCommand(console, inventory, selection, state, install, doctor, audit, globalJson, environment);
-        var exitCode = await command.ExecuteAsync(null!);
-
-        Assert.Equal(0, exitCode);
-        Assert.Contains("current-missing", console.Output, StringComparison.Ordinal);
-        Assert.Contains("Remaining issues", console.Output, StringComparison.Ordinal);
+        return new DashboardCommand(console, inventory, selection, state, install, doctor, audit, globalJson, environment);
     }
 
     private static void PushSelection(TestConsole console, int downSteps)
