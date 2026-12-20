@@ -1,4 +1,6 @@
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using DotVer.Domain;
@@ -584,7 +586,10 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
             ?? throw new InvalidOperationException($"'{path}' does not contain a JSON object; refusing to overwrite it.");
     }
 
-    internal static void WriteAtomically(string target, string content, UnixFileMode? explicitUnixMode = null)
+    internal static void WriteAtomically(string target, string content, UnixFileMode? explicitUnixMode = null) =>
+        WriteBytesAtomically(target, Encoding.UTF8.GetBytes(content), explicitUnixMode);
+
+    internal static void WriteBytesAtomically(string target, ReadOnlySpan<byte> content, UnixFileMode? explicitUnixMode = null)
     {
         var directory = Path.GetDirectoryName(target)!;
         var temp = Path.Combine(directory, $".{Path.GetFileName(target)}.{Guid.NewGuid():N}.tmp");
@@ -601,9 +606,8 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
         {
             // CreateNew: never write through a pre-planted file/symlink at the temp path.
             using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            using (var writer = new StreamWriter(stream))
             {
-                writer.Write(content);
+                stream.Write(content);
             }
 
             if (mode is not null && !OperatingSystem.IsWindows())
@@ -623,5 +627,19 @@ public sealed partial class GlobalJsonService : IGlobalJsonService
 
             throw;
         }
+    }
+
+    [UnsupportedOSPlatform("windows")]
+    internal static UnixFileMode OwnerOnlyOrRestrictedUnixMode(string existingPath)
+    {
+        const UnixFileMode ownerReadWrite = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        var info = new FileInfo(existingPath);
+        if (!info.Exists || info.LinkTarget is not null)
+        {
+            return ownerReadWrite;
+        }
+
+        return (File.GetUnixFileMode(existingPath) | ownerReadWrite) &
+               ~(UnixFileMode.GroupWrite | UnixFileMode.OtherWrite);
     }
 }

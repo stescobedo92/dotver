@@ -199,6 +199,7 @@ public static class JsonReports
             ["executablePath"] = outcome.ExecutablePath,
             ["assetName"] = outcome.AssetName,
             ["sha256"] = outcome.Sha256,
+            ["attestationVerified"] = outcome.AttestationVerified,
             ["note"] = outcome.Note
         });
     }

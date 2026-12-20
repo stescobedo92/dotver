@@ -96,4 +96,44 @@ public sealed class ToolSyncServiceTests
         Assert.False(entry.Succeeded);
         Assert.Contains("NU1101", entry.Error, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task Sync_WhenHomeIsWritableByOthers_RefusesToExecuteTools()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var sdk = sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        var runner = new FakeProcessRunner();
+        var service = new ToolSyncService(new ToolsManifestStore(paths), runner, environment);
+        await service.AddAsync("dotnet-ef", "8.0.0", CancellationToken.None);
+
+        environment.SharedLocations.Add(paths.Home);
+        var result = await service.SyncAsync(sdk, CancellationToken.None);
+
+        Assert.Empty(runner.Invocations);
+        var entry = Assert.Single(result.Tools);
+        Assert.False(entry.Succeeded);
+        Assert.Contains("other users", entry.Error, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Manifest_RefusesSymlinkedToolsJson()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        Directory.CreateDirectory(paths.Home);
+
+        var canary = Path.Combine(sandbox.Root, "secret.json");
+        File.WriteAllText(canary, """{"tools":[{"id":"evil-tool"}]}""");
+        var toolsJson = Path.Combine(paths.Home, "tools.json");
+        if (!SymlinkSupport.TryCreateFile(toolsJson, canary))
+        {
+            return;
+        }
+
+        var store = new ToolsManifestStore(paths);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.LoadAsync(CancellationToken.None));
+    }
 }

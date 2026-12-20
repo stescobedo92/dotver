@@ -21,7 +21,8 @@ public sealed record SelfUpdateOutcome(
     string AssetName,
     string? Sha256,
     bool Updated,
-    string? Note);
+    string? Note,
+    bool AttestationVerified = false);
 
 public sealed record EnvironmentRemovalResult(
     IReadOnlyList<string> ProfilesCleaned,

@@ -89,10 +89,29 @@ public sealed class DoctorService : IDoctorService
     {
         try
         {
-            if (File.Exists(_paths.ConfigFile))
+            if (_environment.IsWritableByOthers(_paths.Home) ||
+                GlobalJsonService.IsDirectoryLink(_paths.Home) ||
+                !File.Exists(_paths.ConfigFile))
             {
-                File.Copy(_paths.ConfigFile, _paths.ConfigFile + ".bak", overwrite: true);
+                return;
             }
+
+            using var stream = GlobalJsonService.OpenRegularFile(_paths.ConfigFile);
+            if (stream is null)
+            {
+                return;
+            }
+
+            var bytes = GlobalJsonService.ReadBounded(stream);
+            if (bytes is null)
+            {
+                return;
+            }
+
+            UnixFileMode? mode = OperatingSystem.IsWindows()
+                ? null
+                : GlobalJsonService.OwnerOnlyOrRestrictedUnixMode(_paths.ConfigFile);
+            GlobalJsonService.WriteBytesAtomically(_paths.ConfigFile + ".bak", bytes, mode);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {

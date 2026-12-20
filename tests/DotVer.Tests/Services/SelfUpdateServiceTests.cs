@@ -240,6 +240,7 @@ public sealed class SelfUpdateServiceTests
         var outcome = await passingService.UpdateAsync(version: null, allowUnofficialSource: false, requireAttestation: true, CancellationToken.None);
 
         Assert.True(outcome.Updated);
+        Assert.True(outcome.AttestationVerified);
         Assert.Equal("new binary", File.ReadAllText(environment.ProcessPath));
         var spec = Assert.Single(passingRunner.Invocations);
         Assert.Equal(Path.Combine(tools, "gh"), spec.FileName);
@@ -248,6 +249,74 @@ public sealed class SelfUpdateServiceTests
         Assert.Contains("--repo", spec.Arguments);
         Assert.Contains("stescobedo92/dotver", spec.Arguments);
         Assert.Contains("stescobedo92/dotver/.github/workflows/release.yml", spec.Arguments);
+    }
+
+    [Fact]
+    public async Task Update_WhenGhIsOnPath_VerifiesAttestationAutomaticallyByDefault_AndFailsClosedOnFailure()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        environment.ProductVersion = "0.3.0";
+        File.WriteAllText(environment.ProcessPath, "old");
+        var tools = sandbox.CreateDirectory("tools");
+        File.WriteAllText(Path.Combine(tools, "gh"), string.Empty);
+        environment.SetUserEnvironmentVariable("PATH", tools);
+        var feed = FeedWith("v0.4.0", ("dotver-linux-x64", "new binary"));
+
+        var failingRunner = new FakeProcessRunner(_ => new ProcessResult(1, string.Empty, "tampered provenance"));
+        var failingService = new SelfUpdateService(feed, environment, failingRunner, DotVerPaths.From(environment));
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => failingService.UpdateAsync(version: null, CancellationToken.None));
+        Assert.Contains("--skip-attestation", ex.Message, StringComparison.Ordinal);
+        Assert.Equal("old", File.ReadAllText(environment.ProcessPath));
+        Assert.Empty(Directory.EnumerateFiles(Path.GetDirectoryName(environment.ProcessPath)!, ".dotver-update-*"));
+
+        var passingRunner = new FakeProcessRunner(_ => new ProcessResult(0, "Verified", string.Empty));
+        var passingService = new SelfUpdateService(feed, environment, passingRunner, DotVerPaths.From(environment));
+
+        var outcome = await passingService.UpdateAsync(version: null, CancellationToken.None);
+
+        Assert.True(outcome.Updated);
+        Assert.True(outcome.AttestationVerified);
+        Assert.Equal("new binary", File.ReadAllText(environment.ProcessPath));
+        Assert.Single(passingRunner.Invocations);
+    }
+
+    [Fact]
+    public async Task Update_WithSkipAttestation_SkipsGhWhenAllowed_AndRefusesConflictWithRequireAttestation()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var environment = sandbox.CreateEnvironment();
+        environment.ProductVersion = "0.3.0";
+        File.WriteAllText(environment.ProcessPath, "old");
+        var tools = sandbox.CreateDirectory("tools");
+        File.WriteAllText(Path.Combine(tools, "gh"), string.Empty);
+        environment.SetUserEnvironmentVariable("PATH", tools);
+        var feed = FeedWith("v0.4.0", ("dotver-linux-x64", "new binary"));
+        var failingRunner = new FakeProcessRunner(_ => new ProcessResult(1, string.Empty, "should not run"));
+        var service = new SelfUpdateService(feed, environment, failingRunner, DotVerPaths.From(environment));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => service.UpdateAsync(version: null, allowUnofficialSource: false, requireAttestation: true, skipAttestation: true, CancellationToken.None));
+
+        environment.SetUserEnvironmentVariable(SelfUpdateService.RequireAttestationVariable, "1");
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => service.UpdateAsync(version: null, allowUnofficialSource: false, requireAttestation: false, skipAttestation: true, CancellationToken.None));
+        environment.DeleteUserEnvironmentVariable(SelfUpdateService.RequireAttestationVariable);
+
+        var outcome = await service.UpdateAsync(
+            version: null,
+            allowUnofficialSource: false,
+            requireAttestation: false,
+            skipAttestation: true,
+            CancellationToken.None);
+
+        Assert.True(outcome.Updated);
+        Assert.False(outcome.AttestationVerified);
+        Assert.Contains("--skip-attestation", outcome.Note, StringComparison.Ordinal);
+        Assert.Empty(failingRunner.Invocations);
+        Assert.Equal("new binary", File.ReadAllText(environment.ProcessPath));
     }
 
     [Fact]

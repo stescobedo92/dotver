@@ -108,4 +108,25 @@ public sealed class JsonReportsTests
         Assert.Equal("8.0.412", first.GetProperty("latestSdk").GetString());
         Assert.Equal("lts", first.GetProperty("releaseType").GetString());
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ForSelfUpdate_IncludesAttestationVerifiedFlag(bool attestationVerified)
+    {
+        var outcome = new SelfUpdateOutcome(
+            "0.4.0",
+            "0.5.0",
+            "/usr/local/bin/dotver",
+            "dotver-linux-x64",
+            "deadbeef",
+            Updated: true,
+            Note: attestationVerified ? null : "checksums.txt only",
+            AttestationVerified: attestationVerified);
+
+        var json = JsonReports.ForSelfUpdate(outcome);
+
+        using var doc = JsonDocument.Parse(json);
+        Assert.Equal(attestationVerified, doc.RootElement.GetProperty("attestationVerified").GetBoolean());
+    }
 }

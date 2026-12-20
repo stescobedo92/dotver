@@ -5,6 +5,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="DotVer.Infrastructure" />
     <InternalsVisibleTo Include="DotVer.Tests" />
   </ItemGroup>
 

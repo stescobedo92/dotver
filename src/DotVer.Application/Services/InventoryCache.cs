@@ -38,6 +38,11 @@ internal sealed class InventoryCache
     private string CacheDirectory => Path.Combine(_paths.Home, "cache");
     private string CacheFile => Path.Combine(CacheDirectory, "inventory.json");
 
+    private bool IsHomeSafeForCache() =>
+        !_environment.IsWritableByOthers(_paths.Home) &&
+        !GlobalJsonService.IsDirectoryLink(_paths.Home) &&
+        !GlobalJsonService.IsDirectoryLink(CacheDirectory);
+
     private StringComparer PathComparer => _environment.IsWindows
         ? StringComparer.OrdinalIgnoreCase
         : StringComparer.Ordinal;
@@ -79,7 +84,7 @@ internal sealed class InventoryCache
         string fingerprint,
         IReadOnlyCollection<string> candidateRoots)
     {
-        if (!Enabled)
+        if (!Enabled || !IsHomeSafeForCache())
         {
             return null;
         }
@@ -87,7 +92,7 @@ internal sealed class InventoryCache
         try
         {
             var info = new FileInfo(CacheFile);
-            if (!info.Exists)
+            if (!info.Exists || info.LinkTarget is not null)
             {
                 return null;
             }
@@ -98,13 +103,19 @@ internal sealed class InventoryCache
                 return null;
             }
 
-            using var stream = new FileStream(CacheFile, FileMode.Open, FileAccess.Read, FileShare.Read);
-            if (stream.Length > MaxCacheBytes)
+            using var stream = GlobalJsonService.OpenRegularFile(CacheFile);
+            if (stream is null)
             {
                 return null;
             }
 
-            using var document = JsonDocument.Parse(stream);
+            var bytes = GlobalJsonService.ReadBounded(stream, MaxCacheBytes);
+            if (bytes is null)
+            {
+                return null;
+            }
+
+            using var document = JsonDocument.Parse(GlobalJsonService.StripUtf8Bom(bytes));
             var root = document.RootElement;
             if (!root.TryGetProperty("schemaVersion", out var schema) || schema.GetInt32() != SchemaVersion ||
                 !root.TryGetProperty("fingerprint", out var stored) ||
@@ -193,15 +204,19 @@ internal sealed class InventoryCache
 
     public void Store(string fingerprint, IReadOnlyList<SdkInstallation> installations)
     {
-        if (!Enabled || installations.Count > MaxEntries)
+        if (!Enabled || installations.Count > MaxEntries || !IsHomeSafeForCache())
         {
             return;
         }
 
-        string? tempFile = null;
         try
         {
             Directory.CreateDirectory(CacheDirectory);
+            if (GlobalJsonService.IsDirectoryLink(CacheDirectory))
+            {
+                return;
+            }
+
             var items = new JsonArray();
             foreach (var sdk in installations)
             {
@@ -219,27 +234,12 @@ internal sealed class InventoryCache
                 ["sdks"] = items
             };
 
-            tempFile = CacheFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(tempFile, payload.ToJsonString());
-            File.Move(tempFile, CacheFile, overwrite: true);
-            tempFile = null;
+            UnixFileMode? mode = OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            GlobalJsonService.WriteAtomically(CacheFile, payload.ToJsonString(), mode);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
         {
             // Cache is best-effort; never fail a scan because of it.
-        }
-        finally
-        {
-            if (tempFile is not null)
-            {
-                try
-                {
-                    File.Delete(tempFile);
-                }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                {
-                }
-            }
         }
     }
 

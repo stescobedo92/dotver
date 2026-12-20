@@ -18,6 +18,9 @@ internal sealed class SelfUpdateSettings : JsonSettings
 
     [CommandOption("--require-attestation")]
     public bool RequireAttestation { get; init; }
+
+    [CommandOption("--skip-attestation")]
+    public bool SkipAttestation { get; init; }
 }
 
 internal sealed class SelfUninstallSettings : JsonSettings
@@ -68,6 +71,7 @@ internal sealed class SelfUpdateCommand : AsyncCommandBase<SelfUpdateSettings>
             settings.Version,
             settings.AllowUnofficialSource,
             settings.RequireAttestation,
+            settings.SkipAttestation,
             cancellation.Token).ConfigureAwait(false);
         if (settings.Json)
         {
@@ -86,11 +90,14 @@ internal sealed class SelfUpdateCommand : AsyncCommandBase<SelfUpdateSettings>
             return 0;
         }
 
+        var provenance = outcome.AttestationVerified ? ", attestation verified" : ", checksums.txt only";
         Console.MarkupLine($"[green]Updated[/] {Markup.Escape(outcome.FromVersion)} -> [aqua]{Markup.Escape(outcome.ToVersion)}[/]");
-        Console.MarkupLine($"  {Markup.Escape(TerminalText.Sanitize(outcome.ExecutablePath))}  [grey]({Markup.Escape(outcome.AssetName)}, sha256 {Markup.Escape(outcome.Sha256 ?? "n/a")})[/]");
+        Console.MarkupLine($"  {Markup.Escape(TerminalText.Sanitize(outcome.ExecutablePath))}  [grey]({Markup.Escape(outcome.AssetName)}, sha256 {Markup.Escape(outcome.Sha256 ?? "n/a")}{provenance})[/]");
         if (outcome.Note is not null)
         {
-            Console.MarkupLine($"[grey]{Markup.Escape(TerminalText.Sanitize(outcome.Note))}[/]");
+            var notePrefix = outcome.AttestationVerified ? "[grey]" : "[yellow]Warning:[/] ";
+            var noteSuffix = outcome.AttestationVerified ? "[/]" : string.Empty;
+            Console.MarkupLine($"{notePrefix}{Markup.Escape(TerminalText.Sanitize(outcome.Note))}{noteSuffix}");
         }
 
         return 0;

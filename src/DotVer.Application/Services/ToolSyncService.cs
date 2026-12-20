@@ -8,6 +8,7 @@ namespace DotVer.Application;
 /// <summary>Persists ~/.dotver/tools.json: the global tools to (re)install after every SDK install.</summary>
 public sealed class ToolsManifestStore : IToolsManifestStore
 {
+    private const long MaxManifestBytes = 1024 * 1024;
     private static readonly JsonSerializerOptions WriteOptions = new() { WriteIndented = true };
 
     private readonly DotVerPaths _paths;
@@ -22,19 +23,26 @@ public sealed class ToolsManifestStore : IToolsManifestStore
     public Task<ToolsManifest> LoadAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!File.Exists(FilePath))
+        if (!File.Exists(FilePath) && new FileInfo(FilePath).LinkTarget is null)
         {
             return Task.FromResult(ToolsManifest.Empty);
         }
 
+        GlobalJsonService.EnsureNoLinkedDirectories(_paths.Home);
+
+        using var stream = GlobalJsonService.OpenRegularFile(FilePath)
+            ?? throw new InvalidOperationException($"'{TerminalText.Sanitize(FilePath)}' is a symbolic link or not a regular file; refusing to read it.");
+        var bytes = GlobalJsonService.ReadBounded(stream, MaxManifestBytes)
+            ?? throw new InvalidOperationException($"'{TerminalText.Sanitize(FilePath)}' exceeds the {MaxManifestBytes}-byte limit.");
+
         JsonObject? root;
         try
         {
-            root = JsonNode.Parse(File.ReadAllText(FilePath)) as JsonObject;
+            root = JsonNode.Parse(GlobalJsonService.StripUtf8Bom(bytes).Span) as JsonObject;
         }
         catch (JsonException exception)
         {
-            throw new InvalidOperationException($"'{TerminalText.Sanitize(FilePath)}' is not valid JSON. Fix or delete it. {exception.Message}", exception);
+            throw new InvalidOperationException($"'{TerminalText.Sanitize(FilePath)}' is not valid JSON. Fix or delete it. {TerminalText.Sanitize(exception.Message)}", exception);
         }
 
         var tools = new List<ToolEntry>();
@@ -80,8 +88,13 @@ public sealed class ToolsManifestStore : IToolsManifestStore
             entries.Add(node);
         }
 
+        GlobalJsonService.EnsureNoLinkedDirectories(_paths.Home);
         Directory.CreateDirectory(_paths.Home);
-        GlobalJsonService.WriteAtomically(FilePath, new JsonObject { ["tools"] = entries }.ToJsonString(WriteOptions) + Environment.NewLine);
+        GlobalJsonService.EnsureNoLinkedDirectories(_paths.Home);
+        UnixFileMode? mode = OperatingSystem.IsWindows()
+            ? null
+            : GlobalJsonService.OwnerOnlyOrRestrictedUnixMode(FilePath);
+        GlobalJsonService.WriteAtomically(FilePath, new JsonObject { ["tools"] = entries }.ToJsonString(WriteOptions) + Environment.NewLine, mode);
         return Task.CompletedTask;
     }
 }
@@ -150,6 +163,27 @@ public sealed partial class ToolSyncService : IToolSyncService
     public async Task<ToolSyncResult> SyncAsync(SdkInstallation sdk, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(sdk);
+        var manifestPath = _store.FilePath;
+        var manifestDirectory = Path.GetDirectoryName(manifestPath);
+        if (!string.IsNullOrEmpty(manifestDirectory) && _environment.IsWritableByOthers(manifestDirectory))
+        {
+            if (!File.Exists(manifestPath) && new FileInfo(manifestPath).LinkTarget is null)
+            {
+                return new ToolSyncResult(sdk, []);
+            }
+
+            return new ToolSyncResult(
+                sdk,
+                [
+                    new ToolSyncEntry(
+                        "tools.json",
+                        null,
+                        Succeeded: false,
+                        ExitCode: 1,
+                        $"Refusing to sync global tools from '{TerminalText.Sanitize(manifestPath)}' because other users can write to '{TerminalText.Sanitize(manifestDirectory)}'.")
+                ]);
+        }
+
         var manifest = await _store.LoadAsync(cancellationToken).ConfigureAwait(false);
         var results = new List<ToolSyncEntry>();
 

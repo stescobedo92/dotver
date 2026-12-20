@@ -146,4 +146,54 @@ public sealed class InventoryCacheTests
         Assert.Contains(scanned, sdk => sdk.Version.Raw == "8.0.412");
         Assert.False(File.Exists(Path.Combine(paths.Home, "cache", "inventory.json")));
     }
+
+    [Fact]
+    public async Task SharedHomeDisablesCacheReadAndWrite()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        var inventory = new InventoryService(paths, environment, new InMemoryConfigStore(DotVerConfig.Empty));
+
+        await inventory.ScanAsync(CancellationToken.None);
+        var cacheFile = Path.Combine(paths.Home, "cache", "inventory.json");
+        Assert.True(File.Exists(cacheFile));
+
+        environment.SharedLocations.Add(paths.Home);
+        var cache = new InventoryCache(paths, environment);
+        var roots = new[] { Path.Combine(paths.ManagedInstalls, "8.0.412") };
+        Assert.Null(cache.TryLoadPairs(cache.ComputeFingerprint(roots), roots));
+
+        File.Delete(cacheFile);
+        var scanned = await inventory.ScanAsync(CancellationToken.None);
+        Assert.Contains(scanned, sdk => sdk.Version.Raw == "8.0.412");
+        Assert.False(File.Exists(cacheFile));
+    }
+
+    [Fact]
+    public async Task PlantedSymlinkAtCacheFileIsNotFollowed()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        var cacheDirectory = Path.Combine(paths.Home, "cache");
+        Directory.CreateDirectory(cacheDirectory);
+
+        var canary = Path.Combine(sandbox.Root, "canary.txt");
+        File.WriteAllText(canary, "keep-me");
+        var cacheFile = Path.Combine(cacheDirectory, "inventory.json");
+        if (!SymlinkSupport.TryCreateFile(cacheFile, canary))
+        {
+            return;
+        }
+
+        var inventory = new InventoryService(paths, environment, new InMemoryConfigStore(DotVerConfig.Empty));
+        var scanned = await inventory.ScanAsync(CancellationToken.None);
+
+        Assert.Contains(scanned, sdk => sdk.Version.Raw == "8.0.412");
+        Assert.Equal("keep-me", File.ReadAllText(canary));
+        Assert.Null(new FileInfo(cacheFile).LinkTarget);
+    }
 }

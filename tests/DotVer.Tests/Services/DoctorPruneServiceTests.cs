@@ -1,5 +1,6 @@
 using DotVer.Application;
 using DotVer.Domain;
+using DotVer.Infrastructure;
 
 namespace DotVer.Tests;
 
@@ -240,6 +241,62 @@ public sealed class DoctorPruneServiceTests
         Assert.All(result.Entries, static entry => Assert.Equal(PruneAction.Keep, entry.Action));
         Assert.Equal(0, result.ReclaimableBytes);
         Assert.True(Directory.Exists(old.HostRoot));
+    }
+
+    [Fact]
+    public async Task Fix_ReplacesPlantedSymlinkAtConfigBackupInsteadOfFollowingIt()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        Directory.CreateDirectory(paths.Shims);
+        File.WriteAllText(Path.Combine(paths.Shims, "dotnet.cmd"), string.Empty);
+
+        var configStore = new JsonConfigStore(paths);
+        await configStore.SaveAsync(
+            new DotVerConfig("6.0.999", "8.0.412", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), []),
+            CancellationToken.None);
+
+        var canary = Path.Combine(sandbox.Root, "canary.txt");
+        File.WriteAllText(canary, "keep-me");
+        var backupPath = paths.ConfigFile + ".bak";
+        if (!SymlinkSupport.TryCreateFile(backupPath, canary))
+        {
+            return;
+        }
+
+        var inventory = new InventoryService(paths, environment, configStore);
+        var doctor = new DoctorService(inventory, configStore, new GlobalJsonService(), new FakeBootstrap(paths), paths, environment);
+
+        await doctor.FixAsync(CancellationToken.None);
+
+        Assert.Equal("keep-me", File.ReadAllText(canary));
+        Assert.Null(new FileInfo(backupPath).LinkTarget);
+        Assert.Contains("6.0.999", File.ReadAllText(backupPath), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Fix_WhenHomeIsWritableByOthers_DoesNotWriteConfigBackup()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        Directory.CreateDirectory(paths.Shims);
+        File.WriteAllText(Path.Combine(paths.Shims, "dotnet.cmd"), string.Empty);
+
+        var seed = new DotVerConfig("6.0.999", "8.0.412", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), []);
+        await new JsonConfigStore(paths).SaveAsync(seed, CancellationToken.None);
+
+        environment.SharedLocations.Add(paths.Home);
+        var configStore = new InMemoryConfigStore(seed);
+        var inventory = new InventoryService(paths, environment, configStore);
+        var doctor = new DoctorService(inventory, configStore, new GlobalJsonService(), new FakeBootstrap(paths), paths, environment);
+
+        await doctor.FixAsync(CancellationToken.None);
+
+        Assert.False(File.Exists(paths.ConfigFile + ".bak"));
     }
 
     private static void WritePayload(string root, int bytes) =>

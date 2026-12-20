@@ -78,7 +78,7 @@ dotver register-root /custom/dotnet
 dotver completions powershell|bash|zsh|fish
 
 # dotver itself
-dotver self-update [--check] [--version 0.4.0] [--allow-unofficial-source]   # verified GitHub release
+dotver self-update [--check] [--version 0.4.0] [--allow-unofficial-source] [--require-attestation] [--skip-attestation]   # verified GitHub release
 dotver self-uninstall [--yes] [--keep-sdks]      # undo shims, profiles, PATH, registry and ~/.dotver
 ```
 
@@ -793,8 +793,12 @@ a dotver that npm, `dotnet tool` or WinGet installed is never replaced, and
 `checksums.txt` is published in the same release as the binaries, so it
 catches a corrupted download, not a replaced asset. The independent check is
 the build provenance attestation each binary carries (from the first release
-after 0.5.1): `gh attestation verify <file> --repo stescobedo92/dotver`
-confirms the file was built by this repository's release workflow.
+after 0.5.1): `self-update` automatically runs `gh attestation verify`
+whenever GitHub CLI (`gh`) is on `PATH` and fails closed if verification fails.
+When `gh` is not installed, `self-update` falls back to `checksums.txt` with a
+warning; pass `--require-attestation` (or set `DOTVER_REQUIRE_ATTESTATION=1`)
+to enforce provenance verification strictly, or pass `--skip-attestation` (when
+`DOTVER_REQUIRE_ATTESTATION` is not set) to skip the `gh` check explicitly.
 `DOTVER_UPDATE_REPOSITORY=owner/repo` points a fork at its own releases, but
 an environment variable alone never decides where the binary comes from:
 with a non-default repository, `self-update` refuses until you also pass
@@ -868,11 +872,15 @@ Move-Item dotver-win-x64.exe "$target\dotver.exe" -Force   # then add that folde
 Attestations exist from the first release after 0.5.1. For 0.5.1 and older,
 compare the file's SHA-256 with the release's `checksums.txt`.
 
+> [!WARNING]
 > **npm, NuGet and WinGet are not published yet.** The repository contains
 > the packaging for all three, but no release has been pushed to those
-> registries. Do not run `npm install -g dotver`, `dotnet tool install -g
-> dotver` or `winget install DotVer.DotVer` until this notice is gone: a
-> package with that name would not come from this project.
+> registries. Maintainers must first claim/publish those package names
+> (`NPM_TOKEN` and `NUGET_API_KEY` in the release workflow, plus manual
+> `wingetcreate submit`) before recommending registry installs. Do not run
+> `npm install -g dotver`, `dotnet tool install -g dotver` or `winget install
+> DotVer.DotVer` until this notice is removed: a package with that name could
+> be claimed by a third party.
 
 Once they are published:
 
@@ -954,6 +962,7 @@ On Windows, the current process cannot mutate the already-open parent shell; if 
 | `DOTVER_NO_BOOTSTRAP` | `1` keeps dotver from touching PATH, profiles or the registry |
 | `DOTVER_NO_CACHE` | `1` disables the inventory cache |
 | `DOTVER_UPDATE_REPOSITORY` | `owner/repo` for `self-update`; requires `--allow-unofficial-source` |
+| `DOTVER_REQUIRE_ATTESTATION` | `1` requires Sigstore build provenance verification via `gh` during `self-update` and disallows `--skip-attestation` |
 | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | Honored for every download |
 
 ## Documentation used

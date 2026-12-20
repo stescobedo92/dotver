@@ -29,6 +29,13 @@ public interface ISelfUpdateService
     Task<SelfUpdateOutcome> UpdateAsync(string? version, bool allowUnofficialSource, CancellationToken cancellationToken);
 
     Task<SelfUpdateOutcome> UpdateAsync(string? version, bool allowUnofficialSource, bool requireAttestation, CancellationToken cancellationToken);
+
+    Task<SelfUpdateOutcome> UpdateAsync(
+        string? version,
+        bool allowUnofficialSource,
+        bool requireAttestation,
+        bool skipAttestation,
+        CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -62,14 +69,24 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
         _paths = paths;
     }
 
+    private enum AttestationMode
+    {
+        Opportunistic,
+        Required,
+        Skipped
+    }
+
     public Task<SelfUpdateCheck> CheckAsync(string? version, CancellationToken cancellationToken) =>
         CheckAsync(version, allowUnofficialSource: false, cancellationToken);
 
     public Task<SelfUpdateOutcome> UpdateAsync(string? version, CancellationToken cancellationToken) =>
-        UpdateAsync(version, allowUnofficialSource: false, requireAttestation: false, cancellationToken);
+        UpdateAsync(version, allowUnofficialSource: false, requireAttestation: false, skipAttestation: false, cancellationToken);
 
     public Task<SelfUpdateOutcome> UpdateAsync(string? version, bool allowUnofficialSource, CancellationToken cancellationToken) =>
-        UpdateAsync(version, allowUnofficialSource, requireAttestation: false, cancellationToken);
+        UpdateAsync(version, allowUnofficialSource, requireAttestation: false, skipAttestation: false, cancellationToken);
+
+    public Task<SelfUpdateOutcome> UpdateAsync(string? version, bool allowUnofficialSource, bool requireAttestation, CancellationToken cancellationToken) =>
+        UpdateAsync(version, allowUnofficialSource, requireAttestation, skipAttestation: false, cancellationToken);
 
     public async Task<SelfUpdateCheck> CheckAsync(string? version, bool allowUnofficialSource, CancellationToken cancellationToken)
     {
@@ -83,8 +100,15 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
         return BuildCheck(release, repository, version is not null);
     }
 
-    public async Task<SelfUpdateOutcome> UpdateAsync(string? version, bool allowUnofficialSource, bool requireAttestation, CancellationToken cancellationToken)
+    public async Task<SelfUpdateOutcome> UpdateAsync(
+        string? version,
+        bool allowUnofficialSource,
+        bool requireAttestation,
+        bool skipAttestation,
+        CancellationToken cancellationToken)
     {
+        var attestationMode = ResolveAttestationMode(requireAttestation, skipAttestation);
+
         var repository = ResolveRepository();
         if (RefuseUnofficial(repository, allowUnofficialSource) is { } refusal)
         {
@@ -126,11 +150,26 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
                 $"Checksum mismatch for {assetName}: expected {expected}, got {actual}. The binary was not replaced.");
         }
 
-        await ReplaceExecutableAsync(check.ExecutablePath, bytes, repository, IsAttestationRequired(requireAttestation), cancellationToken).ConfigureAwait(false);
-        var note = _environment.IsWindows
-            ? $"The previous binary was kept as {check.ExecutablePath}.old (a running image cannot be deleted); the next self-update removes it."
-            : null;
-        return new SelfUpdateOutcome(check.CurrentVersion, release.Version, check.ExecutablePath, assetName, actual, Updated: true, note);
+        var (attestationVerified, attestationNote) = await ReplaceExecutableAsync(
+            check.ExecutablePath,
+            bytes,
+            repository,
+            attestationMode,
+            cancellationToken).ConfigureAwait(false);
+
+        var notes = new List<string>();
+        if (!string.IsNullOrWhiteSpace(attestationNote))
+        {
+            notes.Add(attestationNote);
+        }
+
+        if (_environment.IsWindows)
+        {
+            notes.Add($"The previous binary was kept as {check.ExecutablePath}.old (a running image cannot be deleted); the next self-update removes it.");
+        }
+
+        var note = notes.Count == 0 ? null : string.Join(" ", notes);
+        return new SelfUpdateOutcome(check.CurrentVersion, release.Version, check.ExecutablePath, assetName, actual, Updated: true, note, attestationVerified);
     }
 
     // The gate runs before any network call: a refused source is never even contacted.
@@ -274,13 +313,32 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
             : throw new InvalidOperationException($"{RepositoryVariable} must look like owner/repo.");
     }
 
-    private bool IsAttestationRequired(bool requireAttestation)
+    private AttestationMode ResolveAttestationMode(bool requireAttestation, bool skipAttestation)
     {
-        if (requireAttestation)
+        if (requireAttestation && skipAttestation)
         {
-            return true;
+            throw new InvalidOperationException("--require-attestation and --skip-attestation are mutually exclusive.");
         }
 
+        var requiredByEnvironment = IsAttestationRequiredByEnvironment();
+        if (skipAttestation)
+        {
+            if (requiredByEnvironment)
+            {
+                throw new InvalidOperationException(
+                    $"{RequireAttestationVariable} is set in the environment, so --skip-attestation is not allowed.");
+            }
+
+            return AttestationMode.Skipped;
+        }
+
+        return requireAttestation || requiredByEnvironment
+            ? AttestationMode.Required
+            : AttestationMode.Opportunistic;
+    }
+
+    private bool IsAttestationRequiredByEnvironment()
+    {
         var value = _environment.GetEnvironmentVariable(RequireAttestationVariable)?.Trim();
         return value is not null &&
                (value == "1" ||
@@ -288,11 +346,11 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
                 string.Equals(value, "yes", StringComparison.OrdinalIgnoreCase));
     }
 
-    private async Task ReplaceExecutableAsync(
+    private async Task<(bool AttestationVerified, string? AttestationNote)> ReplaceExecutableAsync(
         string target,
         byte[] bytes,
         string repository,
-        bool requireAttestation,
+        AttestationMode attestationMode,
         CancellationToken cancellationToken)
     {
         var targetInfo = new FileInfo(target);
@@ -315,10 +373,11 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
                 await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
             }
 
-            if (requireAttestation)
-            {
-                await VerifyAttestationAsync(temp, repository, cancellationToken).ConfigureAwait(false);
-            }
+            var (attestationVerified, attestationNote) = await VerifyAttestationAsync(
+                temp,
+                repository,
+                attestationMode,
+                cancellationToken).ConfigureAwait(false);
 
             if (!OperatingSystem.IsWindows())
             {
@@ -343,10 +402,11 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
 
                 File.Move(resolvedTarget, old);
                 File.Move(temp, resolvedTarget);
-                return;
+                return (attestationVerified, attestationNote);
             }
 
             File.Move(temp, resolvedTarget, overwrite: true);
+            return (attestationVerified, attestationNote);
         }
         catch
         {
@@ -355,18 +415,40 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
         }
     }
 
-    private async Task VerifyAttestationAsync(string artifactPath, string repository, CancellationToken cancellationToken)
+    private async Task<(bool Verified, string? Note)> VerifyAttestationAsync(
+        string artifactPath,
+        string repository,
+        AttestationMode mode,
+        CancellationToken cancellationToken)
     {
+        if (mode == AttestationMode.Skipped)
+        {
+            return (false, "Build provenance attestation check was skipped (--skip-attestation); verified SHA-256 against checksums.txt only.");
+        }
+
         if (_processRunner is null)
         {
-            throw new InvalidOperationException("Build provenance attestation verification requires a process runner.");
+            if (mode == AttestationMode.Required)
+            {
+                throw new InvalidOperationException("Build provenance attestation verification requires a process runner.");
+            }
+
+            return (false, "Build provenance attestation was not verified because no process runner was available (verified SHA-256 against checksums.txt only).");
         }
 
         var ghName = _environment.IsWindows ? "gh.exe" : "gh";
         var excluded = _paths is null ? null : new[] { _paths.Shims };
-        var ghPath = ExecutableLocator.FindOnPath(_environment, ghName, excluded)
-            ?? throw new InvalidOperationException(
-                "GitHub CLI ('gh') was not found on PATH (the current directory is intentionally excluded); cannot verify build provenance attestation.");
+        var ghPath = ExecutableLocator.FindOnPath(_environment, ghName, excluded);
+        if (ghPath is null)
+        {
+            if (mode == AttestationMode.Required)
+            {
+                throw new InvalidOperationException(
+                    "GitHub CLI ('gh') was not found on PATH (the current directory is intentionally excluded); cannot verify build provenance attestation.");
+            }
+
+            return (false, "Build provenance attestation was not verified because GitHub CLI ('gh') was not found on PATH (verified SHA-256 against checksums.txt only; install 'gh' or pass --require-attestation to enforce provenance).");
+        }
 
         var result = await _processRunner.RunAsync(
             new ProcessSpec(
@@ -379,10 +461,16 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
         if (result.ExitCode != 0)
         {
             var detail = TerminalText.Sanitize((result.StandardError.Length > 0 ? result.StandardError : result.StandardOutput).Trim());
+            var guidance = mode == AttestationMode.Opportunistic
+                ? " Authenticate GitHub CLI ('gh auth login' or GH_TOKEN), or pass --skip-attestation to rely on checksums.txt only."
+                : string.Empty;
             throw new InvalidOperationException(
                 $"Build provenance attestation verification failed for {Path.GetFileName(artifactPath)} ({repository})." +
-                (detail.Length == 0 ? string.Empty : " " + detail));
+                (detail.Length == 0 ? string.Empty : " " + detail) +
+                guidance);
         }
+
+        return (true, null);
     }
 
     private static void TryDelete(string path)
