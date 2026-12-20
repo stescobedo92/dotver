@@ -121,10 +121,23 @@ The parent terminal session cannot be modified directly from a child process on 
   `hostfxr.dll`, runtime trace) is in
   `docs/reverse-engineering/dotnet-host-resolution.md`.
 
+## Features added in 0.6.0
+
+- **Multi-architecture native binaries:** published and attested across 8 RIDs (`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `linux-musl-x64`, `linux-musl-arm64`, `osx-arm64`, `osx-x64`) with matching resolution in `SelfUpdateService` and `packaging/npm/scripts/lib.mjs`.
+- **Full interactive TUI:** `DashboardCommand` integrates live channel installation, uninstallation, `global.json` pinning, `audit`, and `doctor [--fix]`.
+- **Runtime composition (`RuntimeAttachService`):** merges SHA-512 verified `shared/` framework trees into an isolated managed SDK root without touching host binaries.
+- **Unmatched pin policies (`UnmatchedPinPolicy` + `dotver config`):** lets the shim fail fast, prompt in interactive terminals, or auto-install when `global.json` is missing.
+- **Safe project TFM inference (`ProjectSdkInferenceService`):** inspects `.csproj`/`.fsproj`/`.vbproj` and `Directory.Build.props` using `OpenRegularFile` + `XmlReader` with `DtdProcessing.Prohibit` (no MSBuild execution).
+- **Declarative workload sync (`WorkloadsManifestStore` + `WorkloadSyncService`):** tracks and syncs workloads in `~/.dotver/workloads.json` with shared-home and symlink guards.
+- **Workspace-aware pruning (`PruneService`):** honors `ProtectedWorkspaces` from `config.json` and `--workspace` flags via `WorkspaceService`.
+- **Reproducible lockfiles (`LockfileService`):** records 8-RID Microsoft-anchored SHA-512 digests in `dotver.lock.json` and re-verifies digests against `IReleaseCatalog` before installing.
+- **Eval-free directory-change hooks (`completions --use-on-cd`, `env --on-cd`) and `dotver prompt`:** assigns `DOTNET_ROOT` literally without `eval`.
+- **Composite GitHub Action (`action.yml`) & `CiTemplateService` (`init-ci`):** verifies `dotver` via Sigstore attestations, installs/caches pinned/locked SDKs, and passes workflow inputs exclusively through environment variables.
+
 ## Design Decisions
 
 - Persistent state lives in `~/.dotver/config.json`.
-- Managed installations never need elevated privileges. On Linux and macOS dotver downloads the release archive, checks its SHA-512 and extracts it itself (`InstallService.InstallFromReleaseArchiveAsync`); no remote script runs. On Windows it uses the official `dotnet-install.ps1`, after checking its Authenticode signature.
+- Managed installations never need elevated privileges. On Windows, Linux, and macOS alike, `dotver` downloads the official release archive directly (`.zip` or `.tar.gz`), verifies its SHA-512 against release metadata, and extracts it safely without executing remote install scripts.
 - Release metadata goes through `ReleaseCatalog`: download URLs may come from a mirror, hashes come from Microsoft's own metadata unless the mirror was configured with `--trust-metadata`.
 - Shims are simple files (`.ps1`, `bash/fish`) so that behavior is visible and debuggable. The one exception is Windows, where the standalone binary installs a copy of itself as `shims\dotnet.exe` and recognizes that name at startup (`ShimIdentity`): a `.cmd` shim hands its arguments to `cmd.exe`, which re-parses them. The `.cmd` shim is only written when dotver is not a single-file executable (the framework-dependent tool).
 

@@ -118,10 +118,26 @@ jobs:
             rid: win-x64
             binary: dotver.exe
             asset: dotver-win-x64.exe
+          - os: windows-latest
+            rid: win-arm64
+            binary: dotver.exe
+            asset: dotver-win-arm64.exe
           - os: ubuntu-latest
             rid: linux-x64
             binary: dotver
             asset: dotver-linux-x64
+          - os: ubuntu-latest
+            rid: linux-arm64
+            binary: dotver
+            asset: dotver-linux-arm64
+          - os: ubuntu-latest
+            rid: linux-musl-x64
+            binary: dotver
+            asset: dotver-linux-musl-x64
+          - os: ubuntu-latest
+            rid: linux-musl-arm64
+            binary: dotver
+            asset: dotver-linux-musl-arm64
           - os: macos-latest
             rid: osx-arm64
             binary: dotver
@@ -165,8 +181,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path artifacts/release | Out-Null
           Copy-Item "artifacts/publish/${{ matrix.rid }}/${{ matrix.binary }}" "artifacts/release/${{ matrix.asset }}"
 
-          if ("${{ matrix.rid }}" -eq "win-x64") {
-            Compress-Archive -Path "artifacts/publish/${{ matrix.rid }}/${{ matrix.binary }}" -DestinationPath "artifacts/release/dotver-win-x64-portable.zip" -Force
+          if ("${{ matrix.rid }}" -like "win-*") {
+            Compress-Archive -Path "artifacts/publish/${{ matrix.rid }}/${{ matrix.binary }}" -DestinationPath "artifacts/release/dotver-${{ matrix.rid }}-portable.zip" -Force
           }
 
       # checksums.txt is published in the same release as the binaries, so it
@@ -402,19 +418,21 @@ jobs:
           ref: ${{ needs.setup.outputs.sha }}
           persist-credentials: false
 
-      # Hash the artifact this run built instead of re-downloading the
-      # published asset: a swapped asset must not be laundered into the manifest.
-      - name: Download win-x64 build artifact
+      # Hash the artifacts this run built instead of re-downloading the
+      # published assets: a swapped asset must not be laundered into the manifest.
+      - name: Download Windows build artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: release-win-x64
+          pattern: release-win-*
           path: artifacts/release
 
       - name: Compute installer SHA256
         shell: pwsh
         run: |
-          $sha256 = (Get-FileHash "artifacts/release/dotver-win-x64-portable.zip" -Algorithm SHA256).Hash.ToUpper()
+          $sha256 = (Get-FileHash "artifacts/release/release-win-x64/dotver-win-x64-portable.zip" -Algorithm SHA256).Hash.ToUpper()
           "INSTALLER_SHA256=$sha256" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $arm64Sha256 = (Get-FileHash "artifacts/release/release-win-arm64/dotver-win-arm64-portable.zip" -Algorithm SHA256).Hash.ToUpper()
+          "INSTALLER_ARM64_SHA256=$arm64Sha256" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Generate manifest
         shell: pwsh
@@ -428,7 +446,8 @@ jobs:
             -Version $env:VERSION `
             -Repository $env:REPOSITORY `
             -PackageIdentifier $packageIdentifier `
-            -InstallerSha256 $env:INSTALLER_SHA256
+            -InstallerSha256 $env:INSTALLER_SHA256 `
+            -InstallerArm64Sha256 $env:INSTALLER_ARM64_SHA256
 
       # The manifest is NOT submitted from here. The action that used to do it
       # was pinned, but what it ran was not: it used another action by branch

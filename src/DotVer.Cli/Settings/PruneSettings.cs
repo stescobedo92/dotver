@@ -9,4 +9,7 @@ internal sealed class PruneSettings : JsonSettings
 
     [CommandOption("--yes")]
     public bool Yes { get; init; }
+
+    [CommandOption("--workspace <DIR>")]
+    public string[] Workspaces { get; init; } = [];
 }

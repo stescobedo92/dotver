@@ -71,6 +71,13 @@ var isEnv = args.Length > 0 && string.Equals(args[0], "env", StringComparison.Or
 var isEach = args.Length > 0 && string.Equals(args[0], "each", StringComparison.OrdinalIgnoreCase);
 var isExplain = args.Length > 0 && string.Equals(args[0], "explain", StringComparison.OrdinalIgnoreCase);
 var isTools = args.Length > 0 && string.Equals(args[0], "tools", StringComparison.OrdinalIgnoreCase);
+var isWorkloads = args.Length > 0 && string.Equals(args[0], "workloads", StringComparison.OrdinalIgnoreCase);
+var isRuntime = args.Length > 0 && string.Equals(args[0], "runtime", StringComparison.OrdinalIgnoreCase);
+var isConfig = args.Length > 0 && string.Equals(args[0], "config", StringComparison.OrdinalIgnoreCase);
+var isInfer = args.Length > 0 && string.Equals(args[0], "infer", StringComparison.OrdinalIgnoreCase);
+var isLock = args.Length > 0 && string.Equals(args[0], "lock", StringComparison.OrdinalIgnoreCase);
+var isPrompt = args.Length > 0 && string.Equals(args[0], "prompt", StringComparison.OrdinalIgnoreCase);
+var isInitCi = args.Length > 0 && string.Equals(args[0], "init-ci", StringComparison.OrdinalIgnoreCase);
 var isMirror = args.Length > 0 && string.Equals(args[0], "mirror", StringComparison.OrdinalIgnoreCase);
 // download only writes archives into the chosen directory; it must stay side-effect free.
 var isDownload = args.Length > 0 && string.Equals(args[0], "download", StringComparison.OrdinalIgnoreCase);
@@ -82,7 +89,7 @@ var wantsHelp = isExec || isEach
     : args.Contains("--help", StringComparer.OrdinalIgnoreCase) || args.Contains("-h", StringComparer.OrdinalIgnoreCase);
 
 // exec/which/completions resolve directly and must stay side-effect free for scripts.
-if (!wantsHelp && !isExec && !isWhich && !isComplete && !isCompletions && !isAudit && !isScan && !isShell && !isEnv && !isEach && !isExplain && !isTools && !isMirror && !isDownload && !isSelf)
+if (!wantsHelp && !isExec && !isWhich && !isComplete && !isCompletions && !isAudit && !isScan && !isShell && !isEnv && !isEach && !isExplain && !isTools && !isWorkloads && !isRuntime && !isConfig && !isInfer && !isLock && !isPrompt && !isInitCi && !isMirror && !isDownload && !isSelf)
 {
     await bootstrap.EnsureConfiguredAsync(CancellationToken.None);
 }
@@ -266,6 +273,48 @@ app.Configure(config =>
         tools.AddCommand<ToolsRemoveCommand>("remove").WithDescription("Forgets a tool (does not uninstall it).");
         tools.AddCommand<ToolsSyncCommand>("sync").WithDescription("Installs/updates every recorded tool with an SDK: dotver tools sync [[token]]");
     });
+
+    config.AddBranch("workloads", workloads =>
+    {
+        workloads.SetDescription(".NET workloads to keep installed for every managed SDK (~/.dotver/workloads.json).");
+        workloads.AddCommand<WorkloadsListCommand>("list").WithDescription("Lists recorded workloads.");
+        workloads.AddCommand<WorkloadsAddCommand>("add").WithDescription("Records a workload: dotver workloads add wasm-tools");
+        workloads.AddCommand<WorkloadsRemoveCommand>("remove").WithDescription("Forgets a workload.");
+        workloads.AddCommand<WorkloadsSyncCommand>("sync").WithDescription("Installs recorded workloads with an SDK: dotver workloads sync [[token]]");
+    });
+
+    config.AddBranch("runtime", runtime =>
+    {
+        runtime.SetDescription("Compose verified shared runtimes inside an isolated managed SDK for multi-targeting.");
+        runtime.AddCommand<RuntimeAttachCommand>("attach").WithDescription("Attaches a SHA-512 verified runtime (e.g. 8.0) into a managed SDK root.");
+        runtime.AddCommand<RuntimeListCommand>("list").WithDescription("Lists runtimes available inside an SDK root.");
+    });
+
+    config.AddBranch("config", cfg =>
+    {
+        cfg.SetDescription("Configure shim policies and protected workspaces in ~/.dotver/config.json.");
+        cfg.AddCommand<ConfigShowCommand>("show").WithDescription("Shows dotver configuration settings.");
+        cfg.AddCommand<ConfigUnmatchedPinCommand>("unmatched-pin").WithDescription("Sets shim behavior when a global.json pin is missing: fallback, fail, prompt, auto-install.");
+        cfg.AddCommand<ConfigAddWorkspaceCommand>("add-workspace").WithDescription("Registers a workspace directory whose global.json pins are protected during dotver prune.");
+        cfg.AddCommand<ConfigRemoveWorkspaceCommand>("remove-workspace").WithDescription("Unregisters a protected workspace directory.");
+    });
+
+    config.AddCommand<InferCommand>("infer")
+        .WithDescription("Infers the recommended SDK channel from .csproj / Directory.Build.props files without running MSBuild.");
+
+    config.AddBranch("lock", lockCmd =>
+    {
+        lockCmd.SetDescription("Generate, verify, and synchronize reproducible dotver.lock.json manifests.");
+        lockCmd.AddCommand<LockGenerateCommand>("generate").WithDescription("Generates dotver.lock.json with Microsoft-anchored SHA-512 hashes across RIDs.");
+        lockCmd.AddCommand<LockVerifyCommand>("verify").WithDescription("Checks whether the current machine satisfies dotver.lock.json.");
+        lockCmd.AddCommand<LockSyncCommand>("sync").WithDescription("Installs missing locked SDKs, tools, and workloads after verifying digests.");
+    });
+
+    config.AddCommand<PromptCommand>("prompt")
+        .WithDescription("Prints the active SDK version cleanly for shell prompts (e.g. Starship / Oh My Posh).");
+
+    config.AddCommand<InitCiCommand>("init-ci")
+        .WithDescription("Generates a starter GitHub Actions workflow or DevContainer configuration using dotver.");
 
     config.AddCommand<AuditCommand>("audit")
         .WithDescription("Reports installed SDKs missing published security fixes (CVE). Exit 1 if vulnerable, 2 if any could not be verified.");

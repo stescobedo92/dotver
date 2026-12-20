@@ -57,6 +57,8 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
     private readonly IProcessRunner? _processRunner;
     private readonly DotVerPaths? _paths;
 
+    internal Func<string, bool>? FileExistsProbe { get; init; }
+
     public SelfUpdateService(
         IReleaseFeed feed,
         IEnvironmentContext environment,
@@ -276,28 +278,28 @@ public sealed partial class SelfUpdateService : ISelfUpdateService
 
     private string? AssetNameForHost()
     {
-        var architecture = _environment.RuntimeArchitecture.ToLowerInvariant();
-        if (_environment.IsWindows)
+        HostPlatform platform;
+        try
         {
-            return architecture == "x64" ? "dotver-win-x64.exe" : null;
+            platform = HostPlatformResolver.Resolve(_environment, FileExistsProbe);
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
         }
 
-        if (_environment.IsLinux)
+        return platform.Rid switch
         {
-            return architecture == "x64" ? "dotver-linux-x64" : null;
-        }
-
-        if (_environment.IsMacOS)
-        {
-            return architecture switch
-            {
-                "arm64" => "dotver-osx-arm64",
-                "x64" => "dotver-osx-x64",
-                _ => null
-            };
-        }
-
-        return null;
+            "win-x64" => "dotver-win-x64.exe",
+            "win-arm64" => "dotver-win-arm64.exe",
+            "linux-x64" => "dotver-linux-x64",
+            "linux-arm64" => "dotver-linux-arm64",
+            "linux-musl-x64" => "dotver-linux-musl-x64",
+            "linux-musl-arm64" => "dotver-linux-musl-arm64",
+            "osx-arm64" => "dotver-osx-arm64",
+            "osx-x64" => "dotver-osx-x64",
+            _ => null
+        };
     }
 
     private string ResolveRepository()

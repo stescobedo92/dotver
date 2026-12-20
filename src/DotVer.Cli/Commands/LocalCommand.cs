@@ -11,6 +11,7 @@ internal sealed class LocalCommand : AsyncCommandBase<LocalSettings>
     private readonly IInventoryService _inventoryService;
     private readonly IStateService _stateService;
     private readonly IVersionResolver _versionResolver;
+    private readonly IProjectSdkInferenceService _inferenceService;
     private readonly IEnvironmentContext _environment;
 
     public LocalCommand(
@@ -19,6 +20,7 @@ internal sealed class LocalCommand : AsyncCommandBase<LocalSettings>
         IInventoryService inventoryService,
         IStateService stateService,
         IVersionResolver versionResolver,
+        IProjectSdkInferenceService inferenceService,
         IEnvironmentContext environment)
         : base(console)
     {
@@ -26,6 +28,7 @@ internal sealed class LocalCommand : AsyncCommandBase<LocalSettings>
         _inventoryService = inventoryService;
         _stateService = stateService;
         _versionResolver = versionResolver;
+        _inferenceService = inferenceService;
         _environment = environment;
     }
 
@@ -35,9 +38,9 @@ internal sealed class LocalCommand : AsyncCommandBase<LocalSettings>
 
         if (settings.Clear)
         {
-            if (!string.IsNullOrWhiteSpace(settings.Version) || !string.IsNullOrWhiteSpace(settings.RollForward))
+            if (settings.Infer || !string.IsNullOrWhiteSpace(settings.Version) || !string.IsNullOrWhiteSpace(settings.RollForward))
             {
-                throw new InvalidOperationException("--clear cannot be combined with a version or --roll-forward.");
+                throw new InvalidOperationException("--clear cannot be combined with a version, --infer or --roll-forward.");
             }
 
             var cleared = _globalJsonService.ClearPin(directory, settings.Parent);
@@ -69,6 +72,25 @@ internal sealed class LocalCommand : AsyncCommandBase<LocalSettings>
             }
 
             rollForward = parsed;
+        }
+
+        if (settings.Infer)
+        {
+            if (!string.IsNullOrWhiteSpace(settings.Version))
+            {
+                throw new InvalidOperationException("--infer cannot be combined with an explicit version argument.");
+            }
+
+            var inferred = await _inferenceService
+                .InferAsync(directory, resolveRemoteIfMissing: true, CancellationToken.None)
+                .ConfigureAwait(false);
+            var targetVersion = inferred.MatchedInstalledVersion ?? inferred.ResolvedRemoteVersion
+                ?? throw new InvalidOperationException(
+                    $"Inferred channel {inferred.RecommendedChannel}, but no matching SDK is installed locally and remote release lookup did not succeed.");
+            var inferredPin = SdkVersion.Parse(targetVersion);
+            var written = _globalJsonService.WritePin(directory, inferredPin, rollForward ?? SdkRollForward.LatestFeature);
+            Report(written.FilePath, written.Version, written.RollForward, inferred.MatchedInstalledVersion is not null, settings.Json);
+            return 0;
         }
 
         if (string.IsNullOrWhiteSpace(settings.Version))

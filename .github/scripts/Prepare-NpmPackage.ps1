@@ -31,7 +31,16 @@ foreach ($line in Get-Content $ChecksumsPath) {
     }
 }
 
-$required = @('dotver-win-x64.exe', 'dotver-linux-x64', 'dotver-osx-arm64', 'dotver-osx-x64')
+$required = @(
+    'dotver-win-x64.exe',
+    'dotver-win-arm64.exe',
+    'dotver-linux-x64',
+    'dotver-linux-arm64',
+    'dotver-linux-musl-x64',
+    'dotver-linux-musl-arm64',
+    'dotver-osx-arm64',
+    'dotver-osx-x64'
+)
 foreach ($asset in $required) {
     if (-not $checksums.Contains($asset)) {
         throw "Checksums file '$ChecksumsPath' has no SHA-256 for $asset; refusing to build an unverifiable package."

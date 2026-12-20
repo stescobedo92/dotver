@@ -347,6 +347,40 @@ public sealed class SelfUpdateServiceTests
         Assert.NotNull(new FileInfo(linkBin).LinkTarget);
     }
 
+    [Theory]
+    [InlineData(TestPlatform.Windows, "x64", false, "dotver-win-x64.exe")]
+    [InlineData(TestPlatform.Windows, "arm64", false, "dotver-win-arm64.exe")]
+    [InlineData(TestPlatform.Linux, "x64", false, "dotver-linux-x64")]
+    [InlineData(TestPlatform.Linux, "arm64", false, "dotver-linux-arm64")]
+    [InlineData(TestPlatform.Linux, "x64", true, "dotver-linux-musl-x64")]
+    [InlineData(TestPlatform.Linux, "arm64", true, "dotver-linux-musl-arm64")]
+    [InlineData(TestPlatform.MacOS, "arm64", false, "dotver-osx-arm64")]
+    [InlineData(TestPlatform.MacOS, "x64", false, "dotver-osx-x64")]
+    public async Task Check_MapsAllEightSupportedNativeBinaryPlatforms(
+        TestPlatform platform,
+        string architecture,
+        bool isMusl,
+        string expectedAsset)
+    {
+        using var sandbox = new TestSandbox(platform);
+        var environment = sandbox.CreateEnvironment();
+        environment.RuntimeArchitecture = architecture;
+        environment.ProductVersion = "0.5.2";
+        File.WriteAllText(environment.ProcessPath, "current");
+
+        var feed = FeedWith("v0.6.0", (expectedAsset, "binary"));
+        var service = new SelfUpdateService(feed, environment)
+        {
+            FileExistsProbe = _ => isMusl
+        };
+
+        var check = await service.CheckAsync(version: null, CancellationToken.None);
+
+        Assert.Equal(expectedAsset, check.AssetName);
+        Assert.True(check.CanSelfUpdate);
+        Assert.True(check.UpdateAvailable);
+    }
+
     private static FakeReleaseFeed FeedWith(string tag, params (string Name, string Content)[] assets)
     {
         var feed = new FakeReleaseFeed();

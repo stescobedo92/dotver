@@ -299,6 +299,59 @@ public sealed class DoctorPruneServiceTests
         Assert.False(File.Exists(paths.ConfigFile + ".bak"));
     }
 
+    [Fact]
+    public async Task Prune_ProtectsSdkPinnedInsideConfiguredAndPassedWorkspaces()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Windows);
+        var pinnedOld = sandbox.CreateSdkInstall("8.0.400", isManaged: true);
+        var unpinnedOld = sandbox.CreateSdkInstall("8.0.405", isManaged: true);
+        sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+
+        var configuredWorkspace = sandbox.CreateDirectory("repo-a");
+        File.WriteAllText(
+            Path.Combine(configuredWorkspace, "global.json"),
+            """{"sdk":{"version":"8.0.400","rollForward":"disable"}}""");
+
+        var extraWorkspace = sandbox.CreateDirectory("repo-b");
+        var extraSub = Directory.CreateDirectory(Path.Combine(extraWorkspace, "apps", "web")).FullName;
+        File.WriteAllText(
+            Path.Combine(extraSub, "global.json"),
+            """{"sdk":{"version":"8.0.405","rollForward":"disable"}}""");
+
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        var configStore = new InMemoryConfigStore(new DotVerConfig(
+            null,
+            null,
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            [],
+            ProtectedWorkspaces: [configuredWorkspace]));
+        var inventory = new InventoryService(paths, environment, configStore);
+        var globalJson = new GlobalJsonService();
+        var installStub = new FakeInstallForWorkspace();
+        var state = new StateService(configStore, new VersionResolver(), inventory, paths, environment);
+        var workspaceService = new WorkspaceService(globalJson, inventory, installStub, environment);
+        var prune = new PruneService(inventory, state, globalJson, environment, workspaceService);
+
+        var result = await prune.PruneAsync(keepLatestPerChannel: true, execute: true, [extraWorkspace], CancellationToken.None);
+
+        Assert.Equal(PruneAction.Skipped, result.Entries.Single(e => e.Version == "8.0.400").Action);
+        Assert.Equal(PruneAction.Skipped, result.Entries.Single(e => e.Version == "8.0.405").Action);
+        Assert.Equal(PruneAction.Keep, result.Entries.Single(e => e.Version == "8.0.412").Action);
+        Assert.True(Directory.Exists(pinnedOld.HostRoot));
+        Assert.True(Directory.Exists(unpinnedOld.HostRoot));
+    }
+
+    private sealed class FakeInstallForWorkspace : IInstallService
+    {
+        public Task<InstallPlan> ResolveInstallPlanAsync(string token, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<InstallOutcome> InstallAsync(string versionOrChannel, InstallOptions? options, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<MultiInstallResult> InstallManyAsync(IReadOnlyList<string> tokens, InstallOptions? options, IProgress<string>? progress, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<InstallOutcome> InstallFromArchiveAsync(string version, string archivePath, ArchiveChecksum checksum, InstallOptions? options, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<RuntimeInstallOutcome> InstallRuntimeAsync(string versionOrChannel, string runtime, string? architecture, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<IReadOnlyList<ReleaseChannel>> ListRemoteAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
     private static void WritePayload(string root, int bytes) =>
         File.WriteAllBytes(Path.Combine(root, "payload.bin"), new byte[bytes]);
 

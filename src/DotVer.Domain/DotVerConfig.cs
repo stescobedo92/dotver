@@ -1,11 +1,24 @@
+using System.Text.Json.Serialization;
+
 namespace DotVer.Domain;
+
+[JsonConverter(typeof(JsonStringEnumConverter<UnmatchedPinPolicy>))]
+public enum UnmatchedPinPolicy
+{
+    Fallback,
+    Fail,
+    Prompt,
+    AutoInstall
+}
 
 public sealed record DotVerConfig(
     string? CurrentVersion,
     string? DefaultVersion,
     Dictionary<string, string> Aliases,
     List<string> RegisteredRoots,
-    MirrorConfig? Mirror = null)
+    MirrorConfig? Mirror = null,
+    UnmatchedPinPolicy UnmatchedPinPolicy = UnmatchedPinPolicy.Fallback,
+    List<string>? ProtectedWorkspaces = null)
 {
     // A fresh instance per call: the collections are mutable, so a shared
     // singleton would leak state between callers.

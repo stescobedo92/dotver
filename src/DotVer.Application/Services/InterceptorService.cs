@@ -9,19 +9,27 @@ public sealed class InterceptorService : IInterceptorService
     private readonly IProcessRunner _processRunner;
     private readonly IEnvironmentContext _environment;
     private readonly DotVerPaths _paths;
+    private readonly IConfigStore? _configStore;
+    private readonly IEnsureService? _ensureService;
+
+    internal Func<string, bool>? PromptConfirm { get; init; }
 
     public InterceptorService(
         ISelectionService selectionService,
         IInventoryService inventoryService,
         IProcessRunner processRunner,
         IEnvironmentContext environment,
-        DotVerPaths paths)
+        DotVerPaths paths,
+        IConfigStore? configStore = null,
+        IEnsureService? ensureService = null)
     {
         _selectionService = selectionService;
         _inventoryService = inventoryService;
         _processRunner = processRunner;
         _environment = environment;
         _paths = paths;
+        _configStore = configStore;
+        _ensureService = ensureService;
     }
 
     /// <summary>How many shim hops lead to this process; each hop passes the next value to its child.</summary>
@@ -46,7 +54,43 @@ public sealed class InterceptorService : IInterceptorService
                 "install or select an SDK with 'dotver install <version>', or remove that launcher from PATH." + Environment.NewLine);
         }
 
-        var selection = await _selectionService.ResolveAsync(cancellationToken).ConfigureAwait(false);
+        var trace = await _selectionService.ExplainAsync(cancellationToken).ConfigureAwait(false);
+        if (trace.Error is not null)
+        {
+            throw new InvalidOperationException(trace.Error);
+        }
+
+        if (trace.Steps.FirstOrDefault(static s => string.Equals(s.Source, "DOTVER_VERSION", StringComparison.Ordinal))?.Outcome == SelectionOutcomes.Skipped &&
+            trace.Steps.FirstOrDefault(static s => string.Equals(s.Source, "global.json", StringComparison.Ordinal)) is { Outcome: SelectionOutcomes.Unmatched } globalStep &&
+            _configStore is not null)
+        {
+            var config = await _configStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+            switch (config.UnmatchedPinPolicy)
+            {
+                case UnmatchedPinPolicy.Fail:
+                    return new ProcessResult(1, string.Empty, "dotver: " + TerminalText.Sanitize(globalStep.Detail) + Environment.NewLine);
+
+                case UnmatchedPinPolicy.AutoInstall:
+                case UnmatchedPinPolicy.Prompt:
+                    var shouldInstall = config.UnmatchedPinPolicy == UnmatchedPinPolicy.AutoInstall ||
+                                        (PromptConfirm is not null ? PromptConfirm(globalStep.Detail) : PromptUserToInstall(globalStep.Detail));
+                    if (!shouldInstall || _ensureService is null)
+                    {
+                        return new ProcessResult(1, string.Empty, "dotver: " + TerminalText.Sanitize(globalStep.Detail) + Environment.NewLine);
+                    }
+
+                    await _ensureService.EnsureAsync(setCurrent: false, directory: null, cancellationToken).ConfigureAwait(false);
+                    trace = await _selectionService.ExplainAsync(cancellationToken).ConfigureAwait(false);
+                    if (trace.Error is not null)
+                    {
+                        throw new InvalidOperationException(trace.Error);
+                    }
+
+                    break;
+            }
+        }
+
+        var selection = trace.Selection;
         var installations = await _inventoryService.ScanAsync(cancellationToken).ConfigureAwait(false);
 
         if (args.SequenceEqual(["--version"]))
@@ -138,5 +182,18 @@ public sealed class InterceptorService : IInterceptorService
         {
             return false;
         }
+    }
+
+    private static bool PromptUserToInstall(string detail)
+    {
+        if (Console.IsInputRedirected || Console.IsOutputRedirected || Console.IsErrorRedirected)
+        {
+            return false;
+        }
+
+        Console.Error.Write($"dotver: {TerminalText.Sanitize(detail)} Install now? [y/N] ");
+        var answer = Console.In.ReadLine()?.Trim();
+        return string.Equals(answer, "y", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(answer, "yes", StringComparison.OrdinalIgnoreCase);
     }
 }

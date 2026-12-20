@@ -24,6 +24,12 @@ internal sealed class InstallSettings : CommandSettings
     [CommandOption("--no-tools")]
     public bool NoTools { get; init; }
 
+    [CommandOption("--no-workloads")]
+    public bool NoWorkloads { get; init; }
+
+    [CommandOption("--with-runtime <RUNTIME_SPEC>")]
+    public string[] WithRuntimes { get; init; } = [];
+
     [CommandOption("--from <ARCHIVE>")]
     public string? From { get; init; }
 

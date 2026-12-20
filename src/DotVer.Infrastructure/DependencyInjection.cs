@@ -48,6 +48,12 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IIdeSettingsService, IdeSettingsService>();
         services.AddSingleton<IToolsManifestStore, ToolsManifestStore>();
         services.AddSingleton<IToolSyncService, ToolSyncService>();
+        services.AddSingleton<IWorkloadsManifestStore, WorkloadsManifestStore>();
+        services.AddSingleton<IWorkloadSyncService, WorkloadSyncService>();
+        services.AddSingleton<IRuntimeAttachService, RuntimeAttachService>();
+        services.AddSingleton<IProjectSdkInferenceService, ProjectSdkInferenceService>();
+        services.AddSingleton<ILockfileService, LockfileService>();
+        services.AddSingleton<ICiTemplateService, CiTemplateService>();
         services.AddSingleton<IHookRunner, HookRunner>();
         services.AddSingleton<IDownloadSources, ConfigDownloadSources>();
         // One catalog for install and download: it is the place that decides

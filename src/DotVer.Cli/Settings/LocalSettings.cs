@@ -15,4 +15,7 @@ internal sealed class LocalSettings : JsonSettings
 
     [CommandOption("--parent")]
     public bool Parent { get; init; }
+
+    [CommandOption("--infer")]
+    public bool Infer { get; init; }
 }

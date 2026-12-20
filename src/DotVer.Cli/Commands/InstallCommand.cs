@@ -12,6 +12,8 @@ internal sealed class InstallCommand : AsyncCommandBase<InstallSettings>
     private readonly IEnvironmentBootstrapService _bootstrapService;
     private readonly IEnvironmentContext _environment;
     private readonly IToolSyncService _toolSync;
+    private readonly IWorkloadSyncService _workloadSync;
+    private readonly IRuntimeAttachService _runtimeAttach;
     private readonly IHookRunner _hooks;
 
     public InstallCommand(
@@ -21,6 +23,8 @@ internal sealed class InstallCommand : AsyncCommandBase<InstallSettings>
         IEnvironmentBootstrapService bootstrapService,
         IEnvironmentContext environment,
         IToolSyncService toolSync,
+        IWorkloadSyncService workloadSync,
+        IRuntimeAttachService runtimeAttach,
         IHookRunner hooks)
         : base(console)
     {
@@ -29,6 +33,8 @@ internal sealed class InstallCommand : AsyncCommandBase<InstallSettings>
         _bootstrapService = bootstrapService;
         _environment = environment;
         _toolSync = toolSync;
+        _workloadSync = workloadSync;
+        _runtimeAttach = runtimeAttach;
         _hooks = hooks;
     }
 
@@ -48,6 +54,11 @@ internal sealed class InstallCommand : AsyncCommandBase<InstallSettings>
         if (offline && !string.IsNullOrWhiteSpace(settings.Runtime))
         {
             throw new InvalidOperationException("--from installs SDK archives only; runtime archives are not supported.");
+        }
+
+        if (settings.WithRuntimes.Length > 0 && !string.IsNullOrWhiteSpace(settings.Runtime))
+        {
+            throw new InvalidOperationException("--with-runtime applies only when installing SDKs, not --runtime.");
         }
 
         if ((offline || !string.IsNullOrWhiteSpace(settings.Runtime)) && tokens.Length > 1)
@@ -81,6 +92,8 @@ internal sealed class InstallCommand : AsyncCommandBase<InstallSettings>
         EnvironmentBootstrapResult? bootstrap = null;
         SdkInstallation? selected = null;
         var toolSyncs = new List<(InstallOutcome Outcome, ToolSyncResult Sync)>();
+        var workloadSyncs = new List<(InstallOutcome Outcome, WorkloadSyncResult Sync)>();
+        var runtimeAttachments = new List<RuntimeAttachOutcome>();
         var hooks = new List<(InstallOutcome Outcome, HookRunResult Hook)>();
 
         await Console.Progress()
@@ -150,8 +163,8 @@ internal sealed class InstallCommand : AsyncCommandBase<InstallSettings>
                     bootstrapTask.Value = 100;
                 }
 
-                // A fresh SDK gets the recorded global tools and the post-install
-                // hook; a no-op re-install skips both.
+                // A fresh SDK gets the recorded global tools, workloads and post-install hook;
+                // a no-op re-install skips those.
                 foreach (var outcome in result.Outcomes.Where(static outcome => !outcome.WasAlreadyInstalled))
                 {
                     if (!settings.NoTools)
@@ -161,7 +174,32 @@ internal sealed class InstallCommand : AsyncCommandBase<InstallSettings>
                         toolsTask.Value = 100;
                     }
 
+                    if (!settings.NoWorkloads)
+                    {
+                        var workloadsTask = ctx.AddTask($"[green]Syncing workloads for {Markup.Escape(outcome.Installation.Version.Raw)}[/]");
+                        workloadSyncs.Add((outcome, await _workloadSync.SyncAsync(outcome.Installation, CancellationToken.None).ConfigureAwait(false)));
+                        workloadsTask.Value = 100;
+                    }
+
                     hooks.Add((outcome, await _hooks.RunAsync("post-install", outcome.Installation, CancellationToken.None).ConfigureAwait(false)));
+                }
+
+                if (settings.WithRuntimes.Length > 0)
+                {
+                    foreach (var outcome in result.Outcomes)
+                    {
+                        foreach (var spec in settings.WithRuntimes.Where(static s => !string.IsNullOrWhiteSpace(s)))
+                        {
+                            var (kind, runtimeToken) = ParseWithRuntimeSpec(spec);
+                            var attachTask = ctx.AddTask($"[green]Attaching {Markup.Escape(kind)} runtime {Markup.Escape(runtimeToken)} to {Markup.Escape(outcome.Installation.Version.Raw)}[/]");
+                            runtimeAttachments.Add(await _runtimeAttach.AttachAsync(
+                                runtimeToken,
+                                outcome.Installation.Version.Raw,
+                                kind,
+                                CancellationToken.None).ConfigureAwait(false));
+                            attachTask.Value = 100;
+                        }
+                    }
                 }
             }).ConfigureAwait(false);
 
@@ -170,12 +208,12 @@ internal sealed class InstallCommand : AsyncCommandBase<InstallSettings>
 
         if (tokens.Length == 1)
         {
-            Console.Write(SingleSummary(installs.Entries[0], effectiveConfig, selected!, bootstrap!, toolSyncs, hooks));
+            Console.Write(SingleSummary(installs.Entries[0], effectiveConfig, selected!, bootstrap!, toolSyncs, workloadSyncs, runtimeAttachments, hooks));
         }
         else
         {
             Console.Write(ManySummary(installs));
-            Console.Write(SelectionSummary(installs, effectiveConfig, bootstrap, toolSyncs, hooks));
+            Console.Write(SelectionSummary(installs, effectiveConfig, bootstrap, toolSyncs, workloadSyncs, runtimeAttachments, hooks));
         }
 
         if (bootstrap is not null)
@@ -194,6 +232,14 @@ internal sealed class InstallCommand : AsyncCommandBase<InstallSettings>
             }
         }
 
+        foreach (var (_, sync) in workloadSyncs)
+        {
+            foreach (var workload in sync.Workloads.Where(static entry => !entry.Succeeded))
+            {
+                Console.MarkupLine($"[yellow]Workload {Markup.Escape(workload.Id)} failed:[/] {Markup.Escape(workload.Error ?? "exit " + workload.ExitCode)}");
+            }
+        }
+
         foreach (var (outcome, hook) in hooks.Where(static entry => entry.Hook.Ran && entry.Hook.ExitCode != 0))
         {
             Console.MarkupLine($"[yellow]post-install hook failed for {Markup.Escape(outcome.Installation.Version.Raw)} (exit {hook.ExitCode}):[/] {Markup.Escape(TerminalText.Sanitize(hook.Output ?? string.Empty))}");
@@ -209,6 +255,8 @@ internal sealed class InstallCommand : AsyncCommandBase<InstallSettings>
         SdkInstallation selected,
         EnvironmentBootstrapResult bootstrap,
         List<(InstallOutcome Outcome, ToolSyncResult Sync)> toolSyncs,
+        List<(InstallOutcome Outcome, WorkloadSyncResult Sync)> workloadSyncs,
+        List<RuntimeAttachOutcome> runtimeAttachments,
         List<(InstallOutcome Outcome, HookRunResult Hook)> hooks)
     {
         var outcome = entry.Outcome!;
@@ -229,6 +277,18 @@ internal sealed class InstallCommand : AsyncCommandBase<InstallSettings>
         if (toolSyncs.Count > 0)
         {
             summary.AddRow(new Text("Global tools"), new Text(DescribeTools(toolSyncs[0].Sync)));
+        }
+
+        if (workloadSyncs.Count > 0 && workloadSyncs[0].Sync.Workloads.Count > 0)
+        {
+            summary.AddRow(new Text("Workloads"), new Text(DescribeWorkloads(workloadSyncs[0].Sync)));
+        }
+
+        foreach (var attachment in runtimeAttachments)
+        {
+            summary.AddRow(
+                new Text("Attached runtime"),
+                new Text($"{attachment.FrameworkName} {attachment.ResolvedRuntimeVersion}" + (attachment.WasAlreadyPresent ? " (already present)" : string.Empty)));
         }
 
         if (hooks.Count > 0 && hooks[0].Hook.Ran)
@@ -272,6 +332,8 @@ internal sealed class InstallCommand : AsyncCommandBase<InstallSettings>
         DotVerConfig effectiveConfig,
         EnvironmentBootstrapResult? bootstrap,
         List<(InstallOutcome Outcome, ToolSyncResult Sync)> toolSyncs,
+        List<(InstallOutcome Outcome, WorkloadSyncResult Sync)> workloadSyncs,
+        List<RuntimeAttachOutcome> runtimeAttachments,
         List<(InstallOutcome Outcome, HookRunResult Hook)> hooks)
     {
         var summary = new Table().Border(TableBorder.Rounded);
@@ -292,6 +354,18 @@ internal sealed class InstallCommand : AsyncCommandBase<InstallSettings>
             summary.AddRow(new Text($"Global tools ({outcome.Installation.Version.Raw})"), new Text(DescribeTools(sync)));
         }
 
+        foreach (var (outcome, sync) in workloadSyncs.Where(static entry => entry.Sync.Workloads.Count > 0))
+        {
+            summary.AddRow(new Text($"Workloads ({outcome.Installation.Version.Raw})"), new Text(DescribeWorkloads(sync)));
+        }
+
+        foreach (var attachment in runtimeAttachments)
+        {
+            summary.AddRow(
+                new Text($"Runtime -> {attachment.TargetSdk.Version.Raw}"),
+                new Text($"{attachment.FrameworkName} {attachment.ResolvedRuntimeVersion}"));
+        }
+
         foreach (var (outcome, hook) in hooks.Where(static entry => entry.Hook.Ran))
         {
             summary.AddRow(new Text($"post-install hook ({outcome.Installation.Version.Raw})"), new Text(DescribeHook(hook)));
@@ -304,6 +378,25 @@ internal sealed class InstallCommand : AsyncCommandBase<InstallSettings>
         sync.Tools.Count == 0
             ? "none configured"
             : (sync.Tools.Count - sync.Failed) + " synced, " + sync.Failed + " failed";
+
+    private static string DescribeWorkloads(WorkloadSyncResult sync) =>
+        (sync.Workloads.Count - sync.Failed) + " synced, " + sync.Failed + " failed";
+
+    private static (string Kind, string Token) ParseWithRuntimeSpec(string raw)
+    {
+        var trimmed = raw.Trim();
+        var colon = trimmed.IndexOf(':');
+        if (colon > 0 && colon + 1 < trimmed.Length)
+        {
+            var prefix = trimmed[..colon].Trim().ToLowerInvariant();
+            if (prefix is "dotnet" or "aspnetcore" or "windowsdesktop")
+            {
+                return (prefix, trimmed[(colon + 1)..].Trim());
+            }
+        }
+
+        return ("dotnet", trimmed);
+    }
 
     private static string DescribeHook(HookRunResult hook) =>
         hook.ExitCode == 0 ? "ran" : "failed (exit " + hook.ExitCode + ")";

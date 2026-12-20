@@ -4,16 +4,16 @@
 
 ## Goals
 
-- Interactive TUI/CLI with `Spectre.Console`.
-- Cross-platform: Windows, Linux, and macOS.
+- Interactive TUI/CLI with `Spectre.Console` (`dotver dashboard` for switching SDKs, pinning `global.json`, installing channels, uninstalling, running `audit`, and running `doctor --fix`).
+- Cross-platform native binaries for 8 targets: Windows (`x64`, `arm64`), Linux glibc & Alpine `musl` (`x64`, `arm64`), and macOS (`arm64`, `x64`).
 - Detection of installed SDKs via official root, `DOTNET_ROOT`, `PATH`, and manually registered roots.
-- Isolated installations in `~/.dotver/installs/<version>` from the official SDK archives (`.zip` on Windows, `.tar.gz` on Linux/macOS), verified against the SHA-512 in the release metadata before anything is extracted, several at once (`install 8.0 9.0 lts`), from a local archive on air-gapped machines (`install --from`), or through a corporate mirror (`mirror set`). Verified SDK archives for any OS/architecture can be prepared with `dotver download` (RIDs resolved the way the `dotnet` host does it). Cross-architecture installs live in `installs/<version>--<arch>` and are never auto-selected; runtime-only installs live in `~/.dotver/runtimes/`.
-- Per-project SDK pins in `global.json` (`dotver local`), one-command onboarding on any machine (`dotver ensure`), and monorepo-wide onboarding (`dotver scan --ensure`).
+- Isolated installations in `~/.dotver/installs/<version>` from the official SDK archives (`.zip` on Windows, `.tar.gz` on Linux/macOS), verified against the SHA-512 in the release metadata before anything is extracted, several at once (`install 8.0 9.0 lts`), from a local archive on air-gapped machines (`install --from`), or through a corporate mirror (`mirror set`). Verified SDK archives for any OS/architecture can be prepared with `dotver download` (RIDs resolved the way the `dotnet` host does it), or locked across platforms in `dotver.lock.json` (`dotver lock`). Cross-architecture installs live in `installs/<version>--<arch>` and are never auto-selected; runtime-only installs live in `~/.dotver/runtimes/`, and shared runtimes can be attached into a managed SDK for multi-targeting (`dotver runtime attach`, `install --with-runtime`).
+- Per-project SDK pins in `global.json` (`dotver local`), safe project-file channel inference (`dotver infer`, `local --infer`, `ensure --infer`), configurable shim policies when a pin is missing (`dotver config unmatched-pin`), one-command onboarding (`dotver ensure`), and monorepo-wide onboarding (`dotver scan --ensure`).
 - A readable explanation of which SDK is active and why (`dotver explain`).
-- Shims to intercept `dotnet --info`, `dotnet --list-sdks`, and `dotnet --version`, plus one-off runs with a specific SDK (`dotver exec`), matrix runs across SDKs (`dotver each`), and pinned interactive shells (`dotver shell`) that never change your global selection.
-- Global tools kept in sync across SDKs (`dotver tools`) and a `post-install` hook.
-- Maintenance built in: update/EOL reporting (`outdated`/`upgrade`), security audits against the official release metadata (`audit`), health checks with repairs (`doctor --fix`), and disk cleanup (`prune`).
-- IDE and CI integration: `env --vscode`, `env --github`, and shell exports for `eval`.
+- Shims to intercept `dotnet --info`, `dotnet --list-sdks`, and `dotnet --version`, plus one-off runs with a specific SDK (`dotver exec`), matrix runs across SDKs (`dotver each`), pinned interactive shells (`dotver shell`), directory-change `DOTNET_ROOT` hooks (`completions --use-on-cd`), and lightweight prompt output (`dotver prompt`).
+- Global tools (`dotver tools`) and `.NET` workloads (`dotver workloads`) kept in sync across SDKs, plus a `post-install` hook.
+- Maintenance built in: update/EOL reporting (`outdated`/`upgrade`), security audits against the official release metadata (`audit`), health checks with repairs (`doctor --fix`), and workspace-aware disk cleanup (`prune --workspace`, `config add-workspace`).
+- IDE and CI integration: `env --vscode`, `env --github`, shell exports, `init-ci --github|--devcontainer`, and the composite GitHub Action (`stescobedo92/dotver@v0.6.0`).
 - Self-contained lifecycle: `self-update` from GitHub releases (checked against the release's `checksums.txt`; every binary also carries a build provenance attestation you can verify) and `self-uninstall`, which only removes what dotver created.
 - Scriptable output (`--json`, stable exit codes) and shell completions for PowerShell, bash, zsh, and fish.
 - Unit tests and pipelines for build/release.
@@ -36,27 +36,36 @@ dotver default 10.0.201      # `default system` clears the default
 dotver alias lts 8.0.412     # reserved names (system/current/default/latest) are rejected
 dotver unalias lts
 
-# Per-project pins
+# Per-project pins, inference and lockfiles
 dotver local 8.0.412 [--roll-forward latestFeature]   # pin this project in global.json (alias: pin)
+dotver local --infer [--roll-forward latestFeature]  # infer from .csproj / Directory.Build.props and pin
 dotver local                 # show the effective pin
 dotver local --clear         # remove this directory's pin (--parent for a parent pin)
-dotver ensure [PATH] [--use]           # install the SDK pinned by global.json if missing (alias: sync)
+dotver infer [PATH] [--json] # inspect TargetFrameworks safely without running MSBuild
+dotver ensure [PATH] [--use] [--infer] # install pinned SDK (or infer if global.json is absent)
 dotver ensure --recursive [PATH]       # install every pin under a tree
 dotver scan [PATH] [--ensure [--dry-run]] [--json]   # every pin in a tree; --ensure installs what is missing
+dotver lock generate [--dir DIR] [--out FILE] [--rid RID] [--workspace] [--json]
+dotver lock verify [--file FILE] [--json]
+dotver lock sync [--file FILE] [--no-tools] [--no-workloads] [--json]
 
-# Installing
-dotver install 10.0.201 [--no-use] [--no-default] [--no-tools]
+# Installing, runtimes, tools and workloads
+dotver install 10.0.201 [--no-use] [--no-default] [--no-tools] [--no-workloads] [--with-runtime 8.0]
 dotver install 8.0
 dotver install lts
 dotver install 8.0.412 --arch arm64        # cross-arch: installs/<version>--<arch>
 dotver install 8.0 --runtime aspnetcore    # runtime-only under ~/.dotver/runtimes
 dotver install 8.0.412 --from ./dotnet-sdk-8.0.412-linux-x64.tar.gz --sha512 <hex>   # offline, digest required
 dotver install 8.0 9.0 lts                 # several SDKs in order; the last one becomes current/default
+dotver runtime attach 8.0 [--to 10.0] [--kind dotnet|aspnetcore|windowsdesktop] [--json]
+dotver runtime list [10.0] [--json]
 dotver download 8.0 9.0 [--rid linux-x64 --rid win-x64] [--out DIR] [--dry-run] [--json]   # verified archives (+ .sha512) for other machines
 dotver list-remote [--json]                # alias: ls-remote
 dotver mirror show | set --install-script <url> --releases-index <url> | clear      # corporate mirror
 dotver tools add dotnet-ef [--version 8.0.0]   # global tools re-installed after every install
 dotver tools list | remove <id> | sync [token]
+dotver workloads add wasm-tools            # .NET workloads re-installed after every install
+dotver workloads list | remove <id> | sync [token] [--update-manifests]
 
 # Running with a specific SDK (nothing persists)
 dotver exec 8.0 -- dotnet test                                   # one command
@@ -65,17 +74,23 @@ dotver shell 8.0 [--shell pwsh|bash|zsh]                         # interactive s
 dotver env [8.0] [--shell powershell|bash|zsh|fish|cmd]          # print exports for eval
 dotver env [8.0] --github                                        # append to GITHUB_ENV / GITHUB_PATH
 dotver env [8.0] --vscode [--dir <path>]                         # write .vscode/settings.json
+dotver env --on-cd                                               # raw DOTNET_ROOT for directory-change hooks
+dotver prompt [--format text|starship|json] [--prefix ".NET "]   # lightweight prompt indicator
 
-# Maintenance
+# Maintenance & configuration
 dotver outdated [--all] [--managed-only] [--json]
 dotver audit [--all] [--managed-only] [--json]   # SDKs missing security fixes: exit 1 vulnerable, 2 unverified
 dotver upgrade 8.0.400 [--prune-old]
 dotver upgrade --all [--prune-old] [--json]
 dotver uninstall 8.0.412
 dotver doctor [--fix] [--json]   # exits non-zero while issues remain
-dotver prune [--keep-latest-per-channel --yes] [--json]  # dry-run unless --yes
+dotver prune [--keep-latest-per-channel --yes] [--workspace DIR] [--json]  # dry-run unless --yes
+dotver config show [--json]
+dotver config unmatched-pin fallback|fail|prompt|auto-install
+dotver config add-workspace ~/Projects | remove-workspace ~/Projects
 dotver register-root /custom/dotnet
-dotver completions powershell|bash|zsh|fish
+dotver completions powershell|bash|zsh|fish [--use-on-cd]
+dotver init-ci [--github|--devcontainer] [--audit] [--output PATH] [--force] [--stdout]
 
 # dotver itself
 dotver self-update [--check] [--version 0.4.0] [--allow-unofficial-source] [--require-attestation] [--skip-attestation]   # verified GitHub release
@@ -487,8 +502,82 @@ $ dotver prune --keep-latest-per-channel
 # still a dry run: shows what would be removed
 
 $ dotver prune --keep-latest-per-channel --yes
-# deletes older patches; current, default, alias targets and the current
-# directory's global.json match (including rollForward) stay protected
+# deletes older patches; current, default, alias targets, the current directory's
+# global.json match, and any configured/passed workspace pins stay protected
+
+# Protect all repositories under ~/Projects even when pruning from ~
+$ dotver config add-workspace ~/Projects
+$ dotver prune --keep-latest-per-channel --yes
+# Or pass extra workspaces ad hoc without saving them in config.json:
+$ dotver prune --keep-latest-per-channel --workspace ~/Projects --workspace ~/Work --yes
+```
+
+### Interactive dashboard, shim policies, inference and lockfiles
+
+- **Full interactive TUI (`dotver` / `dotver dashboard`):** lists all detected SDKs, shows `Current`, `Default`, and active `global.json`, and lets you interactively run `use`, `default`, `local`, `install` (from live channels), `uninstall`, `audit`, `doctor`, and `doctor --fix`.
+- **Configure shim behavior on missing `global.json` pins (`dotver config unmatched-pin`):**
+
+```bash
+$ dotver config unmatched-pin fail           # fail fast instead of falling back to system/default SDK
+$ dotver config unmatched-pin auto-install   # automatically install the missing pinned SDK on dotnet calls
+$ dotver config unmatched-pin prompt         # ask in interactive terminals (auto-fails in CI/redirected stdin)
+$ dotver config unmatched-pin fallback       # default: fall back to current/default/system
+$ dotver config show --json
+```
+
+- **Infer the required SDK safely from `.csproj` / `Directory.Build.props` (`dotver infer`):** reads XML with DTDs disabled and links blocked (never runs MSBuild):
+
+```bash
+$ dotver infer ./src/MyApp
+$ dotver local --infer                       # creates/updates global.json with latestFeature roll-forward
+$ dotver ensure --infer --use                # installs inferred SDK when global.json is missing
+```
+
+- **Attach verified shared runtimes into a managed SDK (`dotver runtime attach`):** run `net8.0` tests using an isolated `10.0` SDK without polluting host files (merges `shared/` only after SHA-512 verification):
+
+```bash
+$ dotver install 10.0 --with-runtime 8.0 --with-runtime aspnetcore:8.0
+$ dotver runtime attach 8.0 --to 10.0
+$ dotver runtime attach 8.0 --to 10.0 --kind aspnetcore
+$ dotver runtime list 10.0
+```
+
+- **Keep `.NET` workloads synced across SDK installs (`dotver workloads`):**
+
+```bash
+$ dotver workloads add wasm-tools
+$ dotver workloads list
+$ dotver install 9.0                         # installs tools + recorded workloads (pass --no-workloads to skip)
+$ dotver workloads sync 9.0 --update-manifests
+```
+
+- **Cross-platform lockfile (`dotver.lock.json`) for reproducible teams & CI (`dotver lock`):** pins SDK versions and Microsoft-anchored SHA-512 hashes across all 8 RIDs plus tools and workloads:
+
+```bash
+$ dotver lock generate --workspace           # scans all global.json pins under cwd and records 8-RID SHA-512s
+$ dotver lock verify                         # exits 1 if this machine is missing a locked SDK
+$ dotver lock sync                           # validates digests against Microsoft metadata before installing
+```
+
+- **Scaffold GitHub Actions & DevContainers (`dotver init-ci`) or use the composite Action:**
+
+```bash
+$ dotver init-ci --github --audit            # writes .github/workflows/dotver.yml
+$ dotver init-ci --devcontainer              # writes .devcontainer/devcontainer.json
+```
+
+Example workflow using the official composite action ([action.yml](action.yml)):
+
+```yaml
+- uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+- name: Setup .NET with dotver
+  uses: stescobedo92/dotver@v0.6.0
+  env:
+    GH_TOKEN: ${{ github.token }}
+  with:
+    audit: "true"
+    # optional: lockfile: dotver.lock.json  or  version: "8.0"
+- run: dotnet test --configuration Release
 ```
 
 ### Scripting and CI
@@ -747,26 +836,33 @@ $ dotver exec 8.0 -- rider64 MySolution.sln
 $ dotver exec 8.0 -- devenv MySolution.sln
 ```
 
-### Shell completions
+### Shell completions, directory-change hooks and prompt integration
 
 ```powershell
-# PowerShell: append the generated script to your profile
+# PowerShell: append the generated script (and optional DOTNET_ROOT cd hook) to your profile
 dotver completions powershell >> $PROFILE
+dotver completions powershell --use-on-cd >> $PROFILE
 ```
 
 ```bash
-# bash: add this line to ~/.bashrc
-source <(dotver completions bash)
+# bash: add to ~/.bashrc (--use-on-cd updates DOTNET_ROOT automatically on cd without eval)
+source <(dotver completions bash --use-on-cd)
 
 # zsh: save as _dotver in a directory on your fpath, or source it
-source <(dotver completions zsh)
+source <(dotver completions zsh --use-on-cd)
 
 # fish
-dotver completions fish > ~/.config/fish/completions/dotver.fish
+dotver completions fish --use-on-cd > ~/.config/fish/completions/dotver.fish
+
+# Show active SDK cleanly in Starship / Oh My Posh / shell prompts
+dotver prompt --format text                  # prints e.g. 8.0.412 (empty when system fallback)
+dotver prompt --format starship              # prints e.g. .NET 8.0.412 (global.json)
 ```
 
 Completions suggest commands plus installed versions and aliases for
 version-taking commands (`use`, `local`, `exec`, `install`, `upgrade`, …).
+When `--use-on-cd` is enabled, shells call `dotver env --on-cd` and assign `DOTNET_ROOT`
+literally without `eval` or `Invoke-Expression`.
 
 ### Update or remove dotver itself
 
@@ -855,14 +951,24 @@ Download the binary for your platform from the
 it, and put it on your `PATH`:
 
 ```bash
-# Linux x64 (macOS: dotver-osx-arm64 or dotver-osx-x64)
+# Linux x64 / arm64 (macOS: dotver-osx-arm64 or dotver-osx-x64)
 gh release download --repo stescobedo92/dotver --pattern dotver-linux-x64
 gh attestation verify dotver-linux-x64 --repo stescobedo92/dotver   # built by this repo's release workflow
 install -m 755 dotver-linux-x64 ~/.local/bin/dotver
+
+# Alpine Linux (musl x64 / arm64)
+gh release download --repo stescobedo92/dotver --pattern dotver-linux-musl-x64
+gh attestation verify dotver-linux-musl-x64 --repo stescobedo92/dotver
+install -m 755 dotver-linux-musl-x64 /usr/local/bin/dotver
+
+# Linux ARM64 (AWS Graviton, Azure Cobalt, Raspberry Pi)
+gh release download --repo stescobedo92/dotver --pattern dotver-linux-arm64
+gh attestation verify dotver-linux-arm64 --repo stescobedo92/dotver
+install -m 755 dotver-linux-arm64 ~/.local/bin/dotver
 ```
 
 ```powershell
-# Windows x64
+# Windows x64 (or dotver-win-arm64.exe on Windows ARM64)
 gh release download --repo stescobedo92/dotver --pattern dotver-win-x64.exe
 gh attestation verify dotver-win-x64.exe --repo stescobedo92/dotver
 $target = New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\dotver"
@@ -922,7 +1028,8 @@ vulnerable system installs stay visible.
 
 Script-oriented and read-only commands skip this bootstrap so they stay
 side-effect free: `exec`, `each`, `shell`, `env`, `which`, `explain`, `scan`,
-`audit`, `tools`, `mirror`, `download`, `completions`, `self-update` and
+`audit`, `tools`, `workloads`, `runtime`, `config`, `infer`, `lock`, `prompt`, `init-ci`,
+`mirror`, `download`, `completions`, `self-update` and
 `self-uninstall` never rewrite shims, `PATH`, or profiles. The `dotnet` shim itself never
 bootstraps either: running `dotnet build` only runs dotnet.
 

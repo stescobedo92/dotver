@@ -160,5 +160,21 @@ public sealed class CompletionTests
         Assert.Null(saved.CurrentVersion);
         Assert.Null(saved.DefaultVersion);
     }
+
+    [Theory]
+    [InlineData(ShellKind.PowerShell, "--on-cd", "DOTNET_ROOT")]
+    [InlineData(ShellKind.Bash, "PROMPT_COMMAND", "DOTNET_ROOT")]
+    [InlineData(ShellKind.Zsh, "add-zsh-hook chpwd", "DOTNET_ROOT")]
+    [InlineData(ShellKind.Fish, "--on-variable PWD", "DOTNET_ROOT")]
+    public void Render_WithUseOnCd_IncludesSafeHookWithoutEval(ShellKind shell, string expectedHook, string expectedEnv)
+    {
+        var script = CompletionScripts.Render(shell, useOnCd: true);
+
+        Assert.Contains(expectedHook, script, StringComparison.Ordinal);
+        Assert.Contains(expectedEnv, script, StringComparison.Ordinal);
+        Assert.Contains("dotver env --on-cd", script, StringComparison.Ordinal);
+        Assert.DoesNotContain("eval", script, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Invoke-Expression", script, StringComparison.OrdinalIgnoreCase);
+    }
 }
 

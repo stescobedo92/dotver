@@ -8,20 +8,30 @@ public sealed class PruneService : IPruneService
     private readonly IStateService _stateService;
     private readonly IGlobalJsonService _globalJsonService;
     private readonly IEnvironmentContext _environment;
+    private readonly IWorkspaceService? _workspaceService;
 
     public PruneService(
         IInventoryService inventoryService,
         IStateService stateService,
         IGlobalJsonService globalJsonService,
-        IEnvironmentContext environment)
+        IEnvironmentContext environment,
+        IWorkspaceService? workspaceService = null)
     {
         _inventoryService = inventoryService;
         _stateService = stateService;
         _globalJsonService = globalJsonService;
         _environment = environment;
+        _workspaceService = workspaceService;
     }
 
-    public async Task<PruneResult> PruneAsync(bool keepLatestPerChannel, bool execute, CancellationToken cancellationToken)
+    public Task<PruneResult> PruneAsync(bool keepLatestPerChannel, bool execute, CancellationToken cancellationToken) =>
+        PruneAsync(keepLatestPerChannel, execute, workspaceDirectories: null, cancellationToken);
+
+    public async Task<PruneResult> PruneAsync(
+        bool keepLatestPerChannel,
+        bool execute,
+        IReadOnlyList<string>? workspaceDirectories,
+        CancellationToken cancellationToken)
     {
         var inventory = await _inventoryService.ScanAsync(forceRefresh: true, cancellationToken).ConfigureAwait(false);
         var config = await _stateService.GetConfigAsync(cancellationToken).ConfigureAwait(false);
@@ -40,6 +50,8 @@ public sealed class PruneService : IPruneService
         var pinMatched = pin is null ? null : GlobalJsonMatcher.Match(pin, inventory, _environment.RuntimeArchitecture);
         var pinMatchedVersion = pinMatched?.Version.Raw;
         var pinMatchedRoot = pinMatched?.HostRoot;
+        var workspacePins = await CollectWorkspaceProtectionsAsync(config, inventory, workspaceDirectories, cancellationToken)
+            .ConfigureAwait(false);
 
         var entries = new List<PruneEntry>();
         long total = 0;
@@ -53,7 +65,7 @@ public sealed class PruneService : IPruneService
             var channel = ChannelOf(sdk);
             var version = sdk.Version.Raw;
 
-            var protectedReason = ProtectedReason(config, pin, pinMatchedVersion, version, pinMatchedRoot, sdk.HostRoot);
+            var protectedReason = ProtectedReason(config, pin, pinMatchedVersion, version, pinMatchedRoot, sdk.HostRoot, workspacePins);
 
             var isLatest = string.Equals(latestByChannel[ChannelArchKey(sdk)], version, StringComparison.OrdinalIgnoreCase);
             if (!keepLatestPerChannel || isLatest)
@@ -78,14 +90,23 @@ public sealed class PruneService : IPruneService
 
             try
             {
-                // Re-validate against fresh config/pin right before deleting:
+                // Re-validate against fresh config/pins right before deleting:
                 // another terminal may have pointed current/default/an alias at
                 // this version since the initial snapshot. A residual race with
                 // the delete itself remains (no cross-process lock in dotver).
                 var freshConfig = await _stateService.GetConfigAsync(cancellationToken).ConfigureAwait(false);
                 var freshPin = _globalJsonService.TryFind(_environment.CurrentDirectory);
                 var freshMatchedSdk = freshPin is null ? null : GlobalJsonMatcher.Match(freshPin, inventory, _environment.RuntimeArchitecture);
-                var nowProtected = ProtectedReason(freshConfig, freshPin, freshMatchedSdk?.Version.Raw, version, freshMatchedSdk?.HostRoot, sdk.HostRoot);
+                var freshWorkspacePins = await CollectWorkspaceProtectionsAsync(freshConfig, inventory, workspaceDirectories, cancellationToken)
+                    .ConfigureAwait(false);
+                var nowProtected = ProtectedReason(
+                    freshConfig,
+                    freshPin,
+                    freshMatchedSdk?.Version.Raw,
+                    version,
+                    freshMatchedSdk?.HostRoot,
+                    sdk.HostRoot,
+                    freshWorkspacePins);
                 if (nowProtected is not null)
                 {
                     reclaimable -= size;
@@ -107,13 +128,84 @@ public sealed class PruneService : IPruneService
         return new PruneResult(entries, total, reclaimable, DryRun: !execute);
     }
 
+    private sealed record WorkspaceProtections(HashSet<string> Versions, HashSet<string> Roots);
+
+    private async Task<WorkspaceProtections> CollectWorkspaceProtectionsAsync(
+        DotVerConfig config,
+        IReadOnlyList<SdkInstallation> inventory,
+        IReadOnlyList<string>? extraWorkspaces,
+        CancellationToken cancellationToken)
+    {
+        var pathComparer = _environment.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var roots = (config.ProtectedWorkspaces ?? [])
+            .Concat(extraWorkspaces ?? [])
+            .Where(static path => !string.IsNullOrWhiteSpace(path))
+            .Select(path => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path.Trim(), _environment.CurrentDirectory)))
+            .Distinct(pathComparer)
+            .ToList();
+
+        var versions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var hostRoots = new HashSet<string>(pathComparer);
+
+        foreach (var root in roots)
+        {
+            if (!Directory.Exists(root) || GlobalJsonService.IsDirectoryLink(root))
+            {
+                continue;
+            }
+
+            if (_workspaceService is not null)
+            {
+                var scan = await _workspaceService.ScanAsync(root, cancellationToken).ConfigureAwait(false);
+                foreach (var entry in scan.Entries)
+                {
+                    if (entry.Invalid)
+                    {
+                        continue;
+                    }
+
+                    if (_globalJsonService.TryRead(entry.FilePath) is { } request)
+                    {
+                        RecordPin(request, inventory, versions, hostRoots);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(entry.MatchedVersion))
+                    {
+                        versions.Add(entry.MatchedVersion);
+                    }
+                }
+            }
+            else if (_globalJsonService.TryFind(root) is { } direct)
+            {
+                RecordPin(direct, inventory, versions, hostRoots);
+            }
+        }
+
+        return new WorkspaceProtections(versions, hostRoots);
+    }
+
+    private void RecordPin(
+        GlobalJsonRequest request,
+        IReadOnlyList<SdkInstallation> inventory,
+        HashSet<string> versions,
+        HashSet<string> hostRoots)
+    {
+        versions.Add(request.Version.Raw);
+        var matched = GlobalJsonMatcher.Match(request, inventory, _environment.RuntimeArchitecture);
+        if (matched is not null)
+        {
+            versions.Add(matched.Version.Raw);
+            hostRoots.Add(matched.HostRoot);
+        }
+    }
+
     private static string? ProtectedReason(
         DotVerConfig config,
         GlobalJsonRequest? pin,
         string? pinMatchedVersion,
         string version,
         string? pinMatchedRoot = null,
-        string? candidateRoot = null)
+        string? candidateRoot = null,
+        WorkspaceProtections? workspacePins = null)
     {
         if (string.Equals(config.CurrentVersion, version, StringComparison.OrdinalIgnoreCase))
         {
@@ -139,6 +231,13 @@ public sealed class PruneService : IPruneService
               string.Equals(pinMatchedRoot, candidateRoot, StringComparison.OrdinalIgnoreCase))))
         {
             return "pinned by global.json";
+        }
+
+        if (workspacePins is not null &&
+            (workspacePins.Versions.Contains(version) ||
+             (candidateRoot is not null && workspacePins.Roots.Contains(candidateRoot))))
+        {
+            return "pinned in workspace";
         }
 
         return null;

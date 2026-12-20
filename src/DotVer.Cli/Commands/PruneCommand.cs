@@ -19,7 +19,9 @@ internal sealed class PruneCommand : AsyncCommandBase<PruneSettings>
     public override async Task<int> ExecuteAsync(CommandContext context, PruneSettings settings)
     {
         var execute = settings.KeepLatestPerChannel && settings.Yes;
-        var result = await _pruneService.PruneAsync(settings.KeepLatestPerChannel, execute, CancellationToken.None).ConfigureAwait(false);
+        var result = await _pruneService
+            .PruneAsync(settings.KeepLatestPerChannel, execute, settings.Workspaces, CancellationToken.None)
+            .ConfigureAwait(false);
         var exitCode = result.Entries.Any(static entry => entry.Action == PruneAction.Failed) ? 1 : 0;
 
         if (settings.Json)

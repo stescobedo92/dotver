@@ -1,5 +1,7 @@
 using DotVer.Application;
+using DotVer.Cli;
 using DotVer.Domain;
+using Spectre.Console.Testing;
 
 namespace DotVer.Tests;
 
@@ -113,6 +115,44 @@ public sealed class ShellEnvTests
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => service.SpawnShellAsync("8.0", "definitely-not-a-shell-xyz", CancellationToken.None));
         Assert.Empty(process.Invocations);
+    }
+
+    [Fact]
+    public async Task PromptCommand_JsonAndStarshipFormat_EmitsSelectedSdkSafely()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        var sdk = sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        var environment = sandbox.CreateEnvironment();
+        var config = new InMemoryConfigStore(new DotVerConfig(
+            "8.0.412",
+            null,
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            []));
+        var paths = DotVerPaths.From(environment);
+        var inventory = new InventoryService(paths, environment, config);
+        var selection = new SelectionService(inventory, config, new GlobalJsonService(), new VersionResolver(), environment);
+        var console = new TestConsole();
+        var command = new PromptCommand(console, selection);
+        var envCommand = new EnvCommand(console, new FakeExec(sdk), selection, environment, new IdeSettingsService());
+
+        var originalOut = Console.Out;
+        await using var capturedPrompt = new StringWriter();
+        await using var capturedOnCd = new StringWriter();
+        try
+        {
+            Console.SetOut(capturedPrompt);
+            await command.ExecuteAsync(null!, new PromptSettings { Format = "starship", Prefix = "sdk:" });
+
+            Console.SetOut(capturedOnCd);
+            await envCommand.ExecuteAsync(null!, new EnvSettings { OnCd = true });
+        }
+        finally
+        {
+            Console.SetOut(originalOut);
+        }
+
+        Assert.Equal("sdk:.NET 8.0.412 (current)" + Environment.NewLine, capturedPrompt.ToString());
+        Assert.Equal(sdk.HostRoot + Environment.NewLine, capturedOnCd.ToString());
     }
 
     private static SdkInstallation Sdk(string hostRoot) => new(

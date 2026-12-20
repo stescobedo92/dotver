@@ -25,7 +25,7 @@ internal sealed class TestEnvironmentContext : IEnvironmentContext
     public bool IsWindows => _platform == TestPlatform.Windows;
     public bool IsLinux => _platform == TestPlatform.Linux;
     public bool IsMacOS => _platform == TestPlatform.MacOS;
-    public string RuntimeArchitecture => "x64";
+    public string RuntimeArchitecture { get; set; } = "x64";
     public string ProductVersion { get; set; } = "0.0.0-test";
 
     /// <summary>True simulates the self-contained single-file binary (release asset, npm, WinGet).</summary>

@@ -16,4 +16,7 @@ public interface IStateService
     Task<RepointResult> RepointVersionAsync(string fromVersion, string toVersion, CancellationToken cancellationToken);
     Task<bool> ClearCurrentAsync(CancellationToken cancellationToken);
     Task<bool> ClearDefaultAsync(CancellationToken cancellationToken);
+    Task<DotVerConfig> SetUnmatchedPinPolicyAsync(UnmatchedPinPolicy policy, CancellationToken cancellationToken);
+    Task<string> AddProtectedWorkspaceAsync(string path, CancellationToken cancellationToken);
+    Task<bool> RemoveProtectedWorkspaceAsync(string path, CancellationToken cancellationToken);
 }

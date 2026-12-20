@@ -28,6 +28,24 @@ internal sealed class EnvCommand : AsyncCommandBase<EnvSettings>
 
     public override async Task<int> ExecuteAsync(CommandContext context, EnvSettings settings)
     {
+        if (settings.OnCd)
+        {
+            if (settings.GitHub || settings.VsCode || settings.Json)
+            {
+                throw new InvalidOperationException("--on-cd cannot be combined with --github, --vscode or --json.");
+            }
+
+            var trace = await _selectionService.ExplainAsync(CancellationToken.None).ConfigureAwait(false);
+            if (trace.Error is null &&
+                trace.Selection.Installation is { CanBeUsedDirectly: true } active &&
+                !active.HostRoot.Any(char.IsControl))
+            {
+                global::System.Console.Out.WriteLine(active.HostRoot);
+            }
+
+            return 0;
+        }
+
         SdkInstallation sdk;
         if (!string.IsNullOrWhiteSpace(settings.Token))
         {

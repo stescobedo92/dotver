@@ -9,22 +9,28 @@ public sealed class EnsureService : IEnsureService
     private readonly IInstallService _installService;
     private readonly IStateService _stateService;
     private readonly IEnvironmentContext _environment;
+    private readonly IProjectSdkInferenceService? _inferenceService;
 
     public EnsureService(
         IGlobalJsonService globalJsonService,
         IInventoryService inventoryService,
         IInstallService installService,
         IStateService stateService,
-        IEnvironmentContext environment)
+        IEnvironmentContext environment,
+        IProjectSdkInferenceService? inferenceService = null)
     {
         _globalJsonService = globalJsonService;
         _inventoryService = inventoryService;
         _installService = installService;
         _stateService = stateService;
         _environment = environment;
+        _inferenceService = inferenceService;
     }
 
-    public async Task<EnsureOutcome> EnsureAsync(bool setCurrent, string? directory, CancellationToken cancellationToken)
+    public Task<EnsureOutcome> EnsureAsync(bool setCurrent, string? directory, CancellationToken cancellationToken) =>
+        EnsureAsync(setCurrent, directory, inferIfMissing: false, cancellationToken);
+
+    public async Task<EnsureOutcome> EnsureAsync(bool setCurrent, string? directory, bool inferIfMissing, CancellationToken cancellationToken)
     {
         var startDirectory = string.IsNullOrWhiteSpace(directory)
             ? _environment.CurrentDirectory
@@ -38,9 +44,53 @@ public sealed class EnsureService : IEnsureService
             startDirectory,
             string.IsNullOrWhiteSpace(directory) ? null : _environment.CurrentDirectory);
 
-        var request = _globalJsonService.TryFind(startDirectory)
-            ?? throw new InvalidOperationException(
-                $"No global.json pin found at or above '{startDirectory}'. Create one with 'dotver local <version>'.");
+        var request = _globalJsonService.TryFind(startDirectory);
+        if (request is null)
+        {
+            if (!inferIfMissing || _inferenceService is null)
+            {
+                throw new InvalidOperationException(
+                    $"No global.json pin found at or above '{startDirectory}'. Create one with 'dotver local <version>'.");
+            }
+
+            var inferred = await _inferenceService
+                .InferAsync(startDirectory, resolveRemoteIfMissing: false, cancellationToken)
+                .ConfigureAwait(false);
+            var installedNowFromInference = false;
+            string resolvedVersion;
+            if (!string.IsNullOrWhiteSpace(inferred.MatchedInstalledVersion))
+            {
+                resolvedVersion = inferred.MatchedInstalledVersion;
+            }
+            else
+            {
+                var installOutcome = await _installService
+                    .InstallAsync(inferred.RecommendedChannel, options: null, cancellationToken)
+                    .ConfigureAwait(false);
+                resolvedVersion = installOutcome.Installation.Version.Raw;
+                installedNowFromInference = !installOutcome.WasAlreadyInstalled;
+            }
+
+            var inferredInventory = await _inventoryService.ScanAsync(cancellationToken).ConfigureAwait(false);
+            var inferredMatched = inferredInventory.FirstOrDefault(sdk =>
+                    sdk.CanBeUsedDirectly &&
+                    string.Equals(sdk.Version.Raw, resolvedVersion, StringComparison.OrdinalIgnoreCase) &&
+                    Architectures.MatchesHost(sdk.Architecture, _environment.RuntimeArchitecture))
+                ?? throw new InvalidOperationException($"Installed {resolvedVersion} but could not locate it in inventory.");
+
+            if (setCurrent)
+            {
+                await _stateService.SetCurrentAsync(inferredMatched.Version.Raw, cancellationToken).ConfigureAwait(false);
+            }
+
+            return new EnsureOutcome(
+                new GlobalJsonRequest(
+                    inferredMatched.Version,
+                    SdkRollForward.LatestFeature,
+                    inferred.ProjectFiles.FirstOrDefault() ?? startDirectory),
+                inferredMatched,
+                installedNowFromInference);
+        }
 
         var inventory = await _inventoryService.ScanAsync(cancellationToken).ConfigureAwait(false);
         var matched = GlobalJsonMatcher.Match(request, inventory, _environment.RuntimeArchitecture);

@@ -18,4 +18,7 @@ internal sealed class EnvSettings : JsonSettings
 
     [CommandOption("--dir <PATH>")]
     public string? Directory { get; init; }
+
+    [CommandOption("--on-cd")]
+    public bool OnCd { get; init; }
 }

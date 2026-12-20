@@ -129,6 +129,112 @@ public sealed class InterceptorServiceTests
         Assert.Equal(realHost, Assert.Single(processRunner.Invocations).FileName);
     }
 
+    [Fact]
+    public async Task Intercept_WithUnmatchedPinPolicyFail_AbortsWithoutExecutingFallbackHost()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        File.WriteAllText(Path.Combine(sandbox.Root, "global.json"), """{"sdk":{"version":"9.0.100","rollForward":"disable"}}""");
+
+        var config = new InMemoryConfigStore(new DotVerConfig(
+            "8.0.412",
+            null,
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            [],
+            UnmatchedPinPolicy: UnmatchedPinPolicy.Fail));
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        var processRunner = new FakeProcessRunner();
+        var inventory = new InventoryService(paths, environment, config);
+        var selectionService = new SelectionService(inventory, config, new GlobalJsonService(), new VersionResolver(), environment);
+        var interceptor = new InterceptorService(selectionService, inventory, processRunner, environment, paths, config);
+
+        var result = await interceptor.ExecuteAsync(["build"], CancellationToken.None);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("9.0.100", result.StandardError, StringComparison.Ordinal);
+        Assert.Empty(processRunner.Invocations);
+    }
+
+    [Fact]
+    public async Task Intercept_WithUnmatchedPinPolicyAutoInstall_InstallsAndRunsPinnedSdk()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        File.WriteAllText(Path.Combine(sandbox.Root, "global.json"), """{"sdk":{"version":"9.0.100","rollForward":"disable"}}""");
+
+        var config = new InMemoryConfigStore(new DotVerConfig(
+            "8.0.412",
+            null,
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            [],
+            UnmatchedPinPolicy: UnmatchedPinPolicy.AutoInstall));
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        var processRunner = new FakeProcessRunner();
+        var inventory = new InventoryService(paths, environment, config);
+        var selectionService = new SelectionService(inventory, config, new GlobalJsonService(), new VersionResolver(), environment);
+        var ensured = false;
+        var ensureStub = new StubEnsureService(() =>
+        {
+            ensured = true;
+            return sandbox.CreateSdkInstall("9.0.100", isManaged: true);
+        });
+        var interceptor = new InterceptorService(selectionService, inventory, processRunner, environment, paths, config, ensureStub);
+
+        var result = await interceptor.ExecuteAsync(["build"], CancellationToken.None);
+
+        Assert.True(ensured);
+        Assert.Equal(0, result.ExitCode);
+        var spec = Assert.Single(processRunner.Invocations);
+        Assert.Contains("9.0.100", spec.FileName, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Intercept_WithUnmatchedPinPolicyPrompt_PromptsAndRespectsDecline()
+    {
+        using var sandbox = new TestSandbox(TestPlatform.Linux);
+        sandbox.CreateSdkInstall("8.0.412", isManaged: true);
+        File.WriteAllText(Path.Combine(sandbox.Root, "global.json"), """{"sdk":{"version":"9.0.100","rollForward":"disable"}}""");
+
+        var config = new InMemoryConfigStore(new DotVerConfig(
+            "8.0.412",
+            null,
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            [],
+            UnmatchedPinPolicy: UnmatchedPinPolicy.Prompt));
+        var environment = sandbox.CreateEnvironment();
+        var paths = DotVerPaths.From(environment);
+        var processRunner = new FakeProcessRunner();
+        var inventory = new InventoryService(paths, environment, config);
+        var selectionService = new SelectionService(inventory, config, new GlobalJsonService(), new VersionResolver(), environment);
+        var ensureStub = new StubEnsureService(() => sandbox.CreateSdkInstall("9.0.100", isManaged: true));
+        var interceptor = new InterceptorService(selectionService, inventory, processRunner, environment, paths, config, ensureStub)
+        {
+            PromptConfirm = _ => false
+        };
+
+        var declined = await interceptor.ExecuteAsync(["build"], CancellationToken.None);
+
+        Assert.Equal(1, declined.ExitCode);
+        Assert.Empty(processRunner.Invocations);
+    }
+
+    private sealed class StubEnsureService(Func<SdkInstallation> install) : IEnsureService
+    {
+        public Task<EnsureOutcome> EnsureAsync(bool setCurrent, string? directory, CancellationToken cancellationToken)
+        {
+            var sdk = install();
+            return Task.FromResult(new EnsureOutcome(
+                new GlobalJsonRequest(sdk.Version, SdkRollForward.Disable, "global.json"),
+                sdk,
+                InstalledNow: true));
+        }
+
+        public Task<EnsureOutcome> EnsureAsync(bool setCurrent, string? directory, bool inferIfMissing, CancellationToken cancellationToken) =>
+            EnsureAsync(setCurrent, directory, cancellationToken);
+    }
+
     private static InterceptorService CreateInterceptor(TestEnvironmentContext environment, InMemoryConfigStore config, FakeProcessRunner processRunner)
     {
         var paths = DotVerPaths.From(environment);

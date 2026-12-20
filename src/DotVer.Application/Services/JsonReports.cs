@@ -650,6 +650,212 @@ public static class JsonReports
         });
     }
 
+    public static string ForConfig(DotVerConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        var aliases = new JsonObject();
+        foreach (var pair in config.Aliases.OrderBy(static pair => pair.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            aliases[pair.Key] = pair.Value;
+        }
+
+        var roots = new JsonArray();
+        foreach (var root in config.RegisteredRoots)
+        {
+            roots.Add(root);
+        }
+
+        var workspaces = new JsonArray();
+        foreach (var workspace in config.ProtectedWorkspaces ?? [])
+        {
+            workspaces.Add(workspace);
+        }
+
+        return Root(new JsonObject
+        {
+            ["currentVersion"] = config.CurrentVersion,
+            ["defaultVersion"] = config.DefaultVersion,
+            ["unmatchedPinPolicy"] = config.UnmatchedPinPolicy.ToString(),
+            ["aliases"] = aliases,
+            ["registeredRoots"] = roots,
+            ["protectedWorkspaces"] = workspaces
+        });
+    }
+
+    public static string ForWorkloadsManifest(WorkloadsManifest manifest, string filePath)
+    {
+        ArgumentNullException.ThrowIfNull(manifest);
+
+        var workloads = new JsonArray();
+        foreach (var workload in manifest.Workloads)
+        {
+            workloads.Add(workload);
+        }
+
+        return Root(new JsonObject { ["filePath"] = filePath, ["workloads"] = workloads });
+    }
+
+    public static string ForWorkloadSync(WorkloadSyncResult result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+
+        var workloads = new JsonArray();
+        foreach (var entry in result.Workloads)
+        {
+            workloads.Add(new JsonObject
+            {
+                ["id"] = entry.Id,
+                ["succeeded"] = entry.Succeeded,
+                ["exitCode"] = entry.ExitCode,
+                ["error"] = entry.Error
+            });
+        }
+
+        return Root(new JsonObject
+        {
+            ["sdkVersion"] = result.Sdk.Version.Raw,
+            ["hostRoot"] = result.Sdk.HostRoot,
+            ["failed"] = result.Failed,
+            ["workloads"] = workloads
+        });
+    }
+
+    public static string ForRuntimeAttach(RuntimeAttachOutcome outcome)
+    {
+        ArgumentNullException.ThrowIfNull(outcome);
+
+        return Root(new JsonObject
+        {
+            ["targetSdkVersion"] = outcome.TargetSdk.Version.Raw,
+            ["targetHostRoot"] = outcome.TargetSdk.HostRoot,
+            ["runtimeKind"] = outcome.RuntimeKind,
+            ["framework"] = outcome.FrameworkName,
+            ["runtimeVersion"] = outcome.ResolvedRuntimeVersion,
+            ["wasAlreadyPresent"] = outcome.WasAlreadyPresent
+        });
+    }
+
+    public static string ForInfer(InferredProjectPin pin)
+    {
+        ArgumentNullException.ThrowIfNull(pin);
+
+        var files = new JsonArray();
+        foreach (var file in pin.ProjectFiles)
+        {
+            files.Add(file);
+        }
+
+        var tfms = new JsonArray();
+        foreach (var tfm in pin.TargetFrameworks)
+        {
+            tfms.Add(tfm);
+        }
+
+        return Root(new JsonObject
+        {
+            ["directory"] = pin.Directory,
+            ["projectFiles"] = files,
+            ["targetFrameworks"] = tfms,
+            ["recommendedChannel"] = pin.RecommendedChannel,
+            ["matchedInstalledVersion"] = pin.MatchedInstalledVersion,
+            ["resolvedRemoteVersion"] = pin.ResolvedRemoteVersion
+        });
+    }
+
+    public static string ForLockGenerate(string filePath, DotVerLockfile lockfile)
+    {
+        ArgumentNullException.ThrowIfNull(lockfile);
+
+        var sdks = new JsonArray();
+        foreach (var sdk in lockfile.Sdks)
+        {
+            var rids = new JsonArray();
+            foreach (var rid in sdk.Artifacts.Keys.OrderBy(static k => k, StringComparer.Ordinal))
+            {
+                rids.Add(rid);
+            }
+
+            sdks.Add(new JsonObject
+            {
+                ["version"] = sdk.Version,
+                ["channel"] = sdk.Channel,
+                ["rids"] = rids
+            });
+        }
+
+        return Root(new JsonObject
+        {
+            ["filePath"] = filePath,
+            ["sdks"] = sdks,
+            ["toolsCount"] = lockfile.Tools.Count,
+            ["workloadsCount"] = lockfile.Workloads.Count
+        });
+    }
+
+    public static string ForLockVerify(LockVerifyResult result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+
+        var entries = new JsonArray();
+        foreach (var entry in result.Entries)
+        {
+            entries.Add(new JsonObject
+            {
+                ["version"] = entry.Version,
+                ["rid"] = entry.Rid,
+                ["sha512"] = entry.ExpectedSha512,
+                ["installed"] = entry.Installed
+            });
+        }
+
+        return Root(new JsonObject
+        {
+            ["filePath"] = result.LockfilePath,
+            ["hostRid"] = result.HostRid,
+            ["allSatisfied"] = result.AllSatisfied,
+            ["entries"] = entries
+        });
+    }
+
+    public static string ForLockSync(LockSyncResult result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+
+        var installed = new JsonArray();
+        foreach (var version in result.InstalledVersions)
+        {
+            installed.Add(version);
+        }
+
+        var present = new JsonArray();
+        foreach (var version in result.AlreadyPresentVersions)
+        {
+            present.Add(version);
+        }
+
+        return Root(new JsonObject
+        {
+            ["filePath"] = result.LockfilePath,
+            ["hostRid"] = result.HostRid,
+            ["installedVersions"] = installed,
+            ["alreadyPresentVersions"] = present,
+            ["toolsSynced"] = result.ToolsSynced,
+            ["workloadsSynced"] = result.WorkloadsSynced
+        });
+    }
+
+    public static string ForPrompt(string? version, string? source, string? hostRoot, string? error)
+    {
+        return Root(new JsonObject
+        {
+            ["version"] = version,
+            ["source"] = source,
+            ["hostRoot"] = hostRoot,
+            ["error"] = error
+        });
+    }
+
     private static string Root(JsonObject payload)
     {
         var root = new JsonObject { ["schemaVersion"] = SchemaVersion };

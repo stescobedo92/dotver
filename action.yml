@@ -1,0 +1,107 @@
+name: Setup .NET with dotver
+description: Install pinned or locked .NET SDKs with SHA-512 verification, optional CVE audit, and Sigstore binary provenance check.
+branding:
+  icon: layers
+  color: green
+
+inputs:
+  version:
+    description: Optional SDK version or channel to install (if omitted, ensures pins from global.json / scan).
+    required: false
+    default: ""
+  dotver-version:
+    description: dotver GitHub release tag (e.g. v0.6.0) or "latest".
+    required: false
+    default: latest
+  audit:
+    description: Set to "true" to run dotver audit --managed-only after installing SDKs.
+    required: false
+    default: "false"
+  lockfile:
+    description: Optional path to a dotver.lock.json file to verify and sync instead of scan --ensure.
+    required: false
+    default: ""
+  working-directory:
+    description: Working directory containing global.json or dotver.lock.json.
+    required: false
+    default: "."
+
+runs:
+  using: composite
+  steps:
+    - name: Install verified dotver binary
+      shell: bash
+      env:
+        DOTVER_VERSION_INPUT: ${{ inputs.dotver-version }}
+        RUNNER_OS_VALUE: ${{ runner.os }}
+        RUNNER_ARCH_VALUE: ${{ runner.arch }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        case "${RUNNER_OS_VALUE}/${RUNNER_ARCH_VALUE}" in
+          Linux/X64)
+            if [ -f /lib/ld-musl-x86_64.so.1 ]; then ASSET="dotver-linux-musl-x64"; else ASSET="dotver-linux-x64"; fi
+            ;;
+          Linux/ARM64)
+            if [ -f /lib/ld-musl-aarch64.so.1 ]; then ASSET="dotver-linux-musl-arm64"; else ASSET="dotver-linux-arm64"; fi
+            ;;
+          macOS/ARM64)
+            ASSET="dotver-osx-arm64"
+            ;;
+          macOS/X64)
+            ASSET="dotver-osx-x64"
+            ;;
+          Windows/X64)
+            ASSET="dotver-win-x64.exe"
+            ;;
+          Windows/ARM64)
+            ASSET="dotver-win-arm64.exe"
+            ;;
+          *)
+            echo "::error::Unsupported runner platform: ${RUNNER_OS_VALUE}/${RUNNER_ARCH_VALUE}"
+            exit 1
+            ;;
+        esac
+
+        BIN_DIR="$RUNNER_TEMP/dotver-bin"
+        mkdir -p "$BIN_DIR"
+        if [ "$DOTVER_VERSION_INPUT" = "latest" ]; then
+          gh release download --repo stescobedo92/dotver --pattern "$ASSET" --dir "$BIN_DIR" --clobber
+        else
+          gh release download "$DOTVER_VERSION_INPUT" --repo stescobedo92/dotver --pattern "$ASSET" --dir "$BIN_DIR" --clobber
+        fi
+
+        gh attestation verify "$BIN_DIR/$ASSET" --repo stescobedo92/dotver --signer-workflow stescobedo92/dotver/.github/workflows/release.yml
+
+        if [ "$RUNNER_OS_VALUE" = "Windows" ]; then
+          mv "$BIN_DIR/$ASSET" "$BIN_DIR/dotver.exe"
+        else
+          chmod +x "$BIN_DIR/$ASSET"
+          mv "$BIN_DIR/$ASSET" "$BIN_DIR/dotver"
+        fi
+        echo "$BIN_DIR" >> "$GITHUB_PATH"
+
+    - name: Provision SDKs and export environment
+      shell: bash
+      env:
+        SDK_VERSION_INPUT: ${{ inputs.version }}
+        AUDIT_INPUT: ${{ inputs.audit }}
+        LOCKFILE_INPUT: ${{ inputs.lockfile }}
+        WORK_DIR_INPUT: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        cd "$WORK_DIR_INPUT"
+        if [ -n "$LOCKFILE_INPUT" ]; then
+          dotver lock sync --file "$LOCKFILE_INPUT"
+          dotver env --github
+        elif [ -n "$SDK_VERSION_INPUT" ]; then
+          dotver install "$SDK_VERSION_INPUT"
+          dotver env "$SDK_VERSION_INPUT" --github
+        else
+          dotver scan --ensure .
+          dotver env --github || true
+        fi
+
+        if [ "$AUDIT_INPUT" = "true" ]; then
+          dotver audit --managed-only
+        fi

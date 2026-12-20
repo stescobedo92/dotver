@@ -265,7 +265,9 @@ public sealed partial class InstallService : IInstallService
             ? version
             : $"{version}--{architecture}";
 
-    private string NormalizeRuntime(string runtime)
+    internal string NormalizeRuntime(string runtime) => NormalizeRuntime(runtime, _environment.IsWindows);
+
+    internal static string NormalizeRuntime(string runtime, bool isWindows)
     {
         var normalized = runtime.Trim().ToLowerInvariant();
         if (normalized is not ("dotnet" or "aspnetcore" or "windowsdesktop"))
@@ -273,7 +275,7 @@ public sealed partial class InstallService : IInstallService
             throw new InvalidOperationException($"Unknown runtime '{TerminalText.Sanitize(runtime.Trim())}'. Supported: dotnet, aspnetcore, windowsdesktop.");
         }
 
-        if (normalized == "windowsdesktop" && !_environment.IsWindows)
+        if (normalized == "windowsdesktop" && !isWindows)
         {
             throw new InvalidOperationException("The windowsdesktop runtime is only available on Windows.");
         }
@@ -281,7 +283,7 @@ public sealed partial class InstallService : IInstallService
         return normalized;
     }
 
-    private static string FrameworkDirectory(string runtime) => runtime switch
+    internal static string FrameworkDirectory(string runtime) => runtime switch
     {
         "aspnetcore" => "Microsoft.AspNetCore.App",
         "windowsdesktop" => "Microsoft.WindowsDesktop.App",
@@ -298,7 +300,7 @@ public sealed partial class InstallService : IInstallService
                 .ToList()
             : [];
 
-    private static bool HasRuntimePayload(string frameworkDirectory, string version, string runtime)
+    internal static bool HasRuntimePayload(string frameworkDirectory, string version, string runtime)
     {
         var versionDirectory = Path.Combine(frameworkDirectory, version);
         if (!Directory.Exists(versionDirectory))

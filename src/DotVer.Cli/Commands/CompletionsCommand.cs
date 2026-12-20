@@ -25,7 +25,7 @@ internal sealed class CompletionsCommand : AsyncCommandBase<CompletionsSettings>
         };
 
         // Raw stdout: the script is meant to be sourced or saved verbatim.
-        global::System.Console.Out.Write(CompletionScripts.Render(shell));
+        global::System.Console.Out.Write(CompletionScripts.Render(shell, settings.UseOnCd));
         return Task.FromResult(0);
     }
 }

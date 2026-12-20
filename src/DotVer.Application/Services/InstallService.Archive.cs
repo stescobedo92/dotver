@@ -341,7 +341,7 @@ public sealed partial class InstallService
 
     // The staging tree was just extracted with link entries refused, so it
     // holds regular files and directories only.
-    private static void MergeInto(string source, string destination)
+    internal static void MergeInto(string source, string destination)
     {
         Directory.CreateDirectory(destination);
         foreach (var directory in Directory.EnumerateDirectories(source))
@@ -392,25 +392,40 @@ public sealed partial class InstallService
                                                Architectures.MatchesHost(sdk.Architecture ?? _environment.RuntimeArchitecture, architecture));
     }
 
-    private async Task ExtractArchiveAsync(string archive, string staging, CancellationToken cancellationToken)
+    private Task ExtractArchiveAsync(string archive, string staging, CancellationToken cancellationToken) =>
+        ExtractArchiveToStagingAsync(archive, staging, _environment.IsWindows, cancellationToken, MaxExtractedBytes, MaxArchiveEntries);
+
+    internal static async Task ExtractArchiveToStagingAsync(
+        string archive,
+        string staging,
+        bool isWindows,
+        CancellationToken cancellationToken,
+        long maxExtractedBytes = DefaultMaxExtractedBytes,
+        int maxArchiveEntries = DefaultMaxArchiveEntries)
     {
         var name = Path.GetFileName(archive);
         if (name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
         {
-            ExtractZip(archive, staging, cancellationToken);
+            ExtractZip(archive, staging, isWindows, maxExtractedBytes, maxArchiveEntries, cancellationToken);
             return;
         }
 
         if (name.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".tgz", StringComparison.OrdinalIgnoreCase))
         {
-            await ExtractTarGzAsync(archive, staging, cancellationToken).ConfigureAwait(false);
+            await ExtractTarGzAsync(archive, staging, isWindows, maxExtractedBytes, maxArchiveEntries, cancellationToken).ConfigureAwait(false);
             return;
         }
 
         throw new InvalidOperationException("Supported archive formats: .zip, .tar.gz, .tgz.");
     }
 
-    private void ExtractZip(string archive, string staging, CancellationToken cancellationToken)
+    private static void ExtractZip(
+        string archive,
+        string staging,
+        bool isWindows,
+        long maxExtractedBytes,
+        int maxArchiveEntries,
+        CancellationToken cancellationToken)
     {
         using var zip = ZipFile.OpenRead(archive);
         long totalExtractedBytes = 0;
@@ -419,9 +434,9 @@ public sealed partial class InstallService
         foreach (var entry in zip.Entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (++entryCount > MaxArchiveEntries)
+            if (++entryCount > maxArchiveEntries)
             {
-                throw new InvalidOperationException($"Refusing to extract archive: entry count exceeds the {MaxArchiveEntries}-entry limit.");
+                throw new InvalidOperationException($"Refusing to extract archive: entry count exceeds the {maxArchiveEntries}-entry limit.");
             }
 
             var unixMode = (entry.ExternalAttributes >> 16) & 0xFFFF;
@@ -432,7 +447,7 @@ public sealed partial class InstallService
 
             if (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\'))
             {
-                if (ResolveEntryPath(staging, entry.FullName) is { } directory)
+                if (ResolveEntryPath(staging, entry.FullName, isWindows) is { } directory)
                 {
                     Directory.CreateDirectory(directory);
                 }
@@ -440,7 +455,7 @@ public sealed partial class InstallService
                 continue;
             }
 
-            var destination = ResolveEntryPath(staging, entry.FullName) ?? throw NotAFileName(entry.FullName);
+            var destination = ResolveEntryPath(staging, entry.FullName, isWindows) ?? throw NotAFileName(entry.FullName);
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             using (var source = entry.Open())
             using (var target = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -450,10 +465,10 @@ public sealed partial class InstallService
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     totalExtractedBytes += read;
-                    if (totalExtractedBytes > MaxExtractedBytes)
+                    if (totalExtractedBytes > maxExtractedBytes)
                     {
                         throw new InvalidOperationException(
-                            $"Refusing to extract archive: uncompressed size exceeds the {MaxExtractedBytes}-byte limit.");
+                            $"Refusing to extract archive: uncompressed size exceeds the {maxExtractedBytes}-byte limit.");
                     }
 
                     target.Write(buffer, 0, read);
@@ -467,7 +482,13 @@ public sealed partial class InstallService
         }
     }
 
-    private async Task ExtractTarGzAsync(string archive, string staging, CancellationToken cancellationToken)
+    private static async Task ExtractTarGzAsync(
+        string archive,
+        string staging,
+        bool isWindows,
+        long maxExtractedBytes,
+        int maxArchiveEntries,
+        CancellationToken cancellationToken)
     {
         await using var file = File.OpenRead(archive);
         await using var gzip = new GZipStream(file, CompressionMode.Decompress);
@@ -478,15 +499,15 @@ public sealed partial class InstallService
         var buffer = new byte[1 << 16];
         while (await reader.GetNextEntryAsync(copyData: false, cancellationToken).ConfigureAwait(false) is { } entry)
         {
-            if (++entryCount > MaxArchiveEntries)
+            if (++entryCount > maxArchiveEntries)
             {
-                throw new InvalidOperationException($"Refusing to extract archive: entry count exceeds the {MaxArchiveEntries}-entry limit.");
+                throw new InvalidOperationException($"Refusing to extract archive: entry count exceeds the {maxArchiveEntries}-entry limit.");
             }
 
             switch (entry.EntryType)
             {
                 case TarEntryType.Directory:
-                    if (ResolveEntryPath(staging, entry.Name) is { } directory)
+                    if (ResolveEntryPath(staging, entry.Name, isWindows) is { } directory)
                     {
                         Directory.CreateDirectory(directory);
                     }
@@ -497,7 +518,7 @@ public sealed partial class InstallService
                 case TarEntryType.V7RegularFile:
                 case TarEntryType.ContiguousFile:
                 {
-                    var destination = ResolveEntryPath(staging, entry.Name) ?? throw NotAFileName(entry.Name);
+                    var destination = ResolveEntryPath(staging, entry.Name, isWindows) ?? throw NotAFileName(entry.Name);
                     Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
                     await using (var target = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     {
@@ -507,10 +528,10 @@ public sealed partial class InstallService
                             while ((read = await entry.DataStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
                             {
                                 totalExtractedBytes += read;
-                                if (totalExtractedBytes > MaxExtractedBytes)
+                                if (totalExtractedBytes > maxExtractedBytes)
                                 {
                                     throw new InvalidOperationException(
-                                        $"Refusing to extract archive: uncompressed size exceeds the {MaxExtractedBytes}-byte limit.");
+                                        $"Refusing to extract archive: uncompressed size exceeds the {maxExtractedBytes}-byte limit.");
                                 }
 
                                 await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
@@ -545,7 +566,7 @@ public sealed partial class InstallService
     // Every entry must land strictly inside the staging directory: no rooted
     // names, no '..' segments, no drive-relative tricks (zip slip). Returns
     // null for an entry that names the archive root itself.
-    private string? ResolveEntryPath(string staging, string entryName)
+    private static string? ResolveEntryPath(string staging, string entryName, bool isWindows)
     {
         var normalized = entryName.Replace('\\', '/');
 
@@ -568,7 +589,7 @@ public sealed partial class InstallService
 
         var root = Path.GetFullPath(staging).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
         var destination = Path.GetFullPath(Path.Combine(root, Path.Combine(segments)));
-        var comparison = _environment.IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var comparison = isWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         if (!destination.StartsWith(root, comparison))
         {
             throw new InvalidOperationException($"Refusing to extract '{TerminalText.Sanitize(entryName)}': it escapes the install directory.");

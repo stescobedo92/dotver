@@ -27,9 +27,9 @@ internal sealed class EnsureCommand : AsyncCommandBase<EnsureSettings>
     {
         if (settings.Recursive)
         {
-            if (settings.Use)
+            if (settings.Use || settings.Infer)
             {
-                throw new InvalidOperationException("--use does not apply to --recursive (it could point at many SDKs).");
+                throw new InvalidOperationException("--use and --infer do not apply to --recursive.");
             }
 
             var root = string.IsNullOrWhiteSpace(settings.Path) ? _environment.CurrentDirectory : settings.Path;
@@ -58,7 +58,9 @@ internal sealed class EnsureCommand : AsyncCommandBase<EnsureSettings>
             return exitCode;
         }
 
-        var outcome = await _ensureService.EnsureAsync(settings.Use, settings.Path, CancellationToken.None).ConfigureAwait(false);
+        var outcome = await _ensureService
+            .EnsureAsync(settings.Use, settings.Path, settings.Infer, CancellationToken.None)
+            .ConfigureAwait(false);
 
         if (settings.Json)
         {
@@ -66,10 +68,14 @@ internal sealed class EnsureCommand : AsyncCommandBase<EnsureSettings>
             return 0;
         }
 
+        var sourceLabel = outcome.Request.FilePath is not null &&
+                          Path.GetFileName(outcome.Request.FilePath).Equals("global.json", StringComparison.OrdinalIgnoreCase)
+            ? "global.json"
+            : "Source";
         var table = new Table().Border(TableBorder.Rounded);
         table.AddColumn("Step");
         table.AddColumn("Value");
-        table.AddRow(new Text("global.json"), new Text(TerminalText.Sanitize(outcome.Request.FilePath ?? "(unknown)")));
+        table.AddRow(new Text(sourceLabel), new Text(TerminalText.Sanitize(outcome.Request.FilePath ?? "(unknown)")));
         table.AddRow(new Text("Requested"), new Text(outcome.Request.Version.Raw));
         table.AddRow(new Text("Resolved"), new Text(outcome.Installation.Version.Raw));
         table.AddRow(new Text("Status"), new Text(outcome.InstalledNow ? "Installed now" : "Already installed"));

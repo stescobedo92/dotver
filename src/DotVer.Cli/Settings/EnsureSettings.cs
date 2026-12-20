@@ -12,4 +12,7 @@ internal sealed class EnsureSettings : JsonSettings
 
     [CommandOption("--recursive")]
     public bool Recursive { get; init; }
+
+    [CommandOption("--infer")]
+    public bool Infer { get; init; }
 }

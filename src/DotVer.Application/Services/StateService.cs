@@ -244,6 +244,58 @@ public sealed class StateService : IStateService
         return true;
     }
 
+    public async Task<DotVerConfig> SetUnmatchedPinPolicyAsync(UnmatchedPinPolicy policy, CancellationToken cancellationToken)
+    {
+        var config = await _configStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+        var updated = config with { UnmatchedPinPolicy = policy };
+        await _configStore.SaveAsync(updated, cancellationToken).ConfigureAwait(false);
+        return updated;
+    }
+
+    public async Task<string> AddProtectedWorkspaceAsync(string path, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        var normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path.Trim(), _environment.CurrentDirectory));
+        if (!Directory.Exists(normalized))
+        {
+            throw new InvalidOperationException($"Directory '{TerminalText.Sanitize(normalized)}' does not exist; nothing was added.");
+        }
+
+        GlobalJsonService.EnsureNoLinkedDirectories(normalized);
+
+        var comparer = _environment.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var config = await _configStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+        var existing = config.ProtectedWorkspaces ?? [];
+        if (!existing.Contains(normalized, comparer))
+        {
+            var updated = new List<string>(existing) { normalized };
+            await _configStore.SaveAsync(config with { ProtectedWorkspaces = updated }, cancellationToken).ConfigureAwait(false);
+        }
+
+        return normalized;
+    }
+
+    public async Task<bool> RemoveProtectedWorkspaceAsync(string path, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        var trimmed = path.Trim();
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(trimmed, _environment.CurrentDirectory));
+        var comparer = _environment.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+        var config = await _configStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+        var existing = config.ProtectedWorkspaces ?? [];
+        var remaining = existing
+            .Where(entry => !comparer.Equals(entry, trimmed) && !comparer.Equals(entry, full))
+            .ToList();
+        if (remaining.Count == existing.Count)
+        {
+            return false;
+        }
+
+        await _configStore.SaveAsync(config with { ProtectedWorkspaces = remaining }, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
     public async Task<RepointResult> RepointVersionAsync(string fromVersion, string toVersion, CancellationToken cancellationToken)
     {
         var config = await _configStore.LoadAsync(cancellationToken).ConfigureAwait(false);

@@ -11,16 +11,32 @@ public static class CompletionScripts
 {
     private const string Commands =
         "dashboard home list ls current explain use local pin default alias unalias ensure sync install scan " +
-        "audit outdated upgrade list-remote ls-remote uninstall doctor prune register-root exec each which shell env info tools mirror self-update self-uninstall completions deactivate";
+        "audit outdated upgrade list-remote ls-remote uninstall doctor prune register-root exec each which shell env info tools workloads runtime config infer lock prompt init-ci mirror self-update self-uninstall completions deactivate";
 
-    public static string Render(ShellKind shell) =>
-        shell switch
+    public static string Render(ShellKind shell) => Render(shell, useOnCd: false);
+
+    public static string Render(ShellKind shell, bool useOnCd)
+    {
+        var completion = shell switch
         {
             ShellKind.PowerShell => PowerShell,
             ShellKind.Bash => Bash,
             ShellKind.Zsh => Zsh,
             ShellKind.Fish => Fish,
             _ => throw new ArgumentOutOfRangeException(nameof(shell), shell, "Supported shells: powershell, bash, zsh, fish.")
+        };
+
+        return useOnCd ? completion + OnCdHook(shell) : completion;
+    }
+
+    private static string OnCdHook(ShellKind shell) =>
+        shell switch
+        {
+            ShellKind.PowerShell => PowerShellCdHook,
+            ShellKind.Bash => BashCdHook,
+            ShellKind.Zsh => ZshCdHook,
+            ShellKind.Fish => FishCdHook,
+            _ => string.Empty
         };
 
     private static string PowerShell => $$"""
@@ -126,12 +142,73 @@ public static class CompletionScripts
     private const string Fish = """
         # dotver completion (fish). Save to ~/.config/fish/completions/dotver.fish
         complete -c dotver -f
-        complete -c dotver -n '__fish_use_subcommand' -a 'dashboard home list ls current explain use local pin default alias unalias ensure sync install scan audit outdated upgrade list-remote ls-remote uninstall doctor prune register-root exec each which shell env info tools mirror self-update self-uninstall completions deactivate'
+        complete -c dotver -n '__fish_use_subcommand' -a 'dashboard home list ls current explain use local pin default alias unalias ensure sync install scan audit outdated upgrade list-remote ls-remote uninstall doctor prune register-root exec each which shell env info tools workloads runtime config infer lock prompt init-ci mirror self-update self-uninstall completions deactivate'
         complete -c dotver -n '__fish_seen_subcommand_from use default' -a '(dotver __complete tokens 2>/dev/null)'
         complete -c dotver -n '__fish_seen_subcommand_from local pin exec each which install shell env info' -a '(dotver __complete sdk-tokens 2>/dev/null)'
         complete -c dotver -n '__fish_seen_subcommand_from uninstall upgrade' -a '(dotver __complete versions 2>/dev/null)'
         complete -c dotver -n '__fish_seen_subcommand_from unalias' -a '(dotver __complete aliases 2>/dev/null)'
         complete -c dotver -n '__fish_seen_subcommand_from completions' -a 'powershell bash zsh fish'
+
+        """;
+
+    private const string PowerShellCdHook = """
+        # dotver auto-DOTNET_ROOT on directory change (direct environment assignment)
+        function global:__dotver_sync_root {
+            $root = dotver env --on-cd 2>$null
+            if ($root) { $env:DOTNET_ROOT = $root.Trim() }
+        }
+        $global:__dotver_original_prompt = $function:prompt
+        function global:prompt {
+            if ($global:__dotver_last_pwd -ne $PWD.Path) {
+                $global:__dotver_last_pwd = $PWD.Path
+                __dotver_sync_root
+            }
+            if ($global:__dotver_original_prompt) { & $global:__dotver_original_prompt } else { "PS $($executionContext.SessionState.Path.CurrentLocation)> " }
+        }
+
+        """;
+
+    private const string BashCdHook = """
+        # dotver auto-DOTNET_ROOT on directory change
+        __dotver_cd_hook() {
+            if [[ "${__DOTVER_LAST_PWD:-}" != "$PWD" ]]; then
+                __DOTVER_LAST_PWD="$PWD"
+                local root
+                root="$(dotver env --on-cd 2>/dev/null)"
+                if [[ -n "$root" ]]; then
+                    export DOTNET_ROOT="$root"
+                fi
+            fi
+        }
+        case ";${PROMPT_COMMAND:-};" in
+            *";__dotver_cd_hook;"*) ;;
+            *) PROMPT_COMMAND="__dotver_cd_hook${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+        esac
+
+        """;
+
+    private const string ZshCdHook = """
+        # dotver auto-DOTNET_ROOT on directory change
+        __dotver_chpwd() {
+            local root
+            root="$(dotver env --on-cd 2>/dev/null)"
+            if [[ -n "$root" ]]; then
+                export DOTNET_ROOT="$root"
+            fi
+        }
+        autoload -Uz add-zsh-hook
+        add-zsh-hook chpwd __dotver_chpwd
+
+        """;
+
+    private const string FishCdHook = """
+        # dotver auto-DOTNET_ROOT on directory change
+        function __dotver_on_pwd --on-variable PWD
+            set -l root (dotver env --on-cd 2>/dev/null)
+            if test -n "$root"
+                set -gx DOTNET_ROOT "$root"
+            end
+        end
 
         """;
 }

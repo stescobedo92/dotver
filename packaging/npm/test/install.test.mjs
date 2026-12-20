@@ -123,14 +123,15 @@ test("expectedChecksumFor requires a 64-hex SHA-256 for the asset", () => {
 
 test("assetNameFor maps supported platforms and rejects the rest", () => {
   assert.equal(assetNameFor("win32", "x64"), "dotver-win-x64.exe");
-  // Windows on arm64 runs the x64 build under emulation.
-  assert.equal(assetNameFor("win32", "arm64"), "dotver-win-x64.exe");
-  assert.equal(assetNameFor("linux", "x64"), "dotver-linux-x64");
+  assert.equal(assetNameFor("win32", "arm64"), "dotver-win-arm64.exe");
+  assert.equal(assetNameFor("linux", "x64", { isMusl: false }), "dotver-linux-x64");
+  assert.equal(assetNameFor("linux", "arm64", { isMusl: false }), "dotver-linux-arm64");
+  assert.equal(assetNameFor("linux", "x64", { isMusl: true }), "dotver-linux-musl-x64");
+  assert.equal(assetNameFor("linux", "arm64", { isMusl: true }), "dotver-linux-musl-arm64");
   assert.equal(assetNameFor("darwin", "arm64"), "dotver-osx-arm64");
   assert.equal(assetNameFor("darwin", "x64"), "dotver-osx-x64");
   assert.equal(assetNameFor("freebsd", "x64"), null);
-  // No arm64 Linux build is published: an x64 binary would only fail at run time.
-  assert.equal(assetNameFor("linux", "arm64"), null);
+  assert.equal(assetNameFor("linux", "arm", { isMusl: false }), null);
   assert.equal(assetNameFor("win32", "ia32"), null);
 });
 

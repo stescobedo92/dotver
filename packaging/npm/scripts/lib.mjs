@@ -11,18 +11,32 @@ const defaultMaxBytes = 256 * 1024 * 1024;
 
 // Only what the release actually publishes. Returning a binary of another
 // architecture would install a package whose launcher can only fail.
-export function assetNameFor(platform, arch) {
+export function assetNameFor(platform, arch, { isMusl } = {}) {
   switch (platform) {
     case "win32":
-      // Windows on arm64 runs x64 binaries under emulation.
-      return arch === "x64" || arch === "arm64" ? "dotver-win-x64.exe" : null;
-    case "linux":
-      return arch === "x64" ? "dotver-linux-x64" : null;
+      if (arch === "x64") return "dotver-win-x64.exe";
+      if (arch === "arm64") return "dotver-win-arm64.exe";
+      return null;
+    case "linux": {
+      const musl = isMusl ?? isMuslLinux(arch);
+      if (arch === "x64") return musl ? "dotver-linux-musl-x64" : "dotver-linux-x64";
+      if (arch === "arm64") return musl ? "dotver-linux-musl-arm64" : "dotver-linux-arm64";
+      return null;
+    }
     case "darwin":
       return arch === "arm64" ? "dotver-osx-arm64" : arch === "x64" ? "dotver-osx-x64" : null;
     default:
       return null;
   }
+}
+
+function isMuslLinux(arch) {
+  const loader = arch === "arm64"
+    ? "/lib/ld-musl-aarch64.so.1"
+    : arch === "x64"
+      ? "/lib/ld-musl-x86_64.so.1"
+      : null;
+  return loader ? fs.existsSync(loader) : false;
 }
 
 export function expectedChecksumFor(packageJson, assetName) {
